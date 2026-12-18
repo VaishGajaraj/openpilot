@@ -1,6 +1,8 @@
 import itertools
 import json
 
+import pytest
+
 from openpilot.tools.road_passability.passability import (
   GpsFix, ModelFrame, build_samples, classify, frame_scores, haversine, main, segment_samples, summarize, to_geojson,
 )
@@ -91,3 +93,64 @@ def test_cli_json(tmp_path):
   assert geojson["type"] == "FeatureCollection"
   assert {f["properties"]["class"] for f in geojson["features"]} >= {"good", "poor"}
   assert all(f["geometry"]["type"] == "LineString" for f in geojson["features"])
+
+
+def _write_rlog(path, gps_service="gpsLocation", source="qcomdiag", with_model=True, no_fix_every=0):
+  from openpilot.cereal import log
+  evts = []
+  for i in range(400):
+    t = 100 + i * 0.05
+    if with_model:
+      e = log.Event.new_message(logMonoTime=int(t * 1e9), valid=True)
+      m = e.init("modelV2")
+      good = i < 200
+      m.laneLineProbs = [0.3, 0.9, 0.9, 0.3] if good else [0.0, 0.05, 0.05, 0.0]
+      m.roadEdgeStds = [0.2, 0.3] if good else [2.0, 2.0]
+      m.confidence = "green" if good else "red"
+      evts.append(e)
+    if i % 20 == 0:
+      g = log.Event.new_message(logMonoTime=int(t * 1e9), valid=True)
+      gg = g.init(gps_service)
+      gg.latitude, gg.longitude, gg.speed = LAT0 + (t - 100) * 10 * DEG_PER_M, LON0, 10.0
+      gg.source = source
+      gg.hasFix = not (no_fix_every and (i // 20) % no_fix_every == 0)
+      gg.flags = 1 if gg.hasFix else 0
+      gg.unixTimestampMillis = int((1.7e9 + t) * 1000)
+      gg.horizontalAccuracy = 0.0 if source == "qcomdiag" else 5.0  # qcomgpsd never sets it
+      evts.append(g)
+  path.write_bytes(b"".join(e.to_bytes() for e in evts))
+
+
+def test_openpilot_log_qcom_gps_and_utc(tmp_path):
+  pytest.importorskip("capnp")
+  from openpilot.tools.road_passability.passability import read_openpilot_log
+  rlog = tmp_path / "rlog"
+  _write_rlog(rlog)
+  frames, fixes, to_utc = read_openpilot_log(str(rlog))
+  assert len(frames) == 400 and len(fixes) == 20
+  assert abs(to_utc(105.0) - (1.7e9 + 105.0)) < 1.0
+
+  out = tmp_path / "out.geojson"
+  main([str(rlog), "-o", str(out), "--segment-m", "50"])
+  feats = json.loads(out.read_text())["features"]
+  assert {f["properties"]["class"] for f in feats} >= {"good", "poor"}
+  assert all(f["properties"]["utc_start"].startswith("2023-11-14T") for f in feats)
+
+
+def test_openpilot_log_drops_fixes_without_fix(tmp_path):
+  pytest.importorskip("capnp")
+  from openpilot.tools.road_passability.passability import read_openpilot_log
+  rlog = tmp_path / "rlog"
+  _write_rlog(rlog, gps_service="gpsLocationExternal", source="ublox", no_fix_every=2)
+  _, fixes, _ = read_openpilot_log(str(rlog))
+  assert len(fixes) == 10
+
+
+def test_openpilot_log_without_model_warns(tmp_path, capsys):
+  pytest.importorskip("capnp")
+  from openpilot.tools.road_passability.passability import read_openpilot_log
+  rlog = tmp_path / "rlog"
+  _write_rlog(rlog, with_model=False)
+  frames, _, _ = read_openpilot_log(str(rlog))
+  assert frames == []
+  assert "no modelV2" in capsys.readouterr().out

@@ -14,7 +14,8 @@ unmarked rural road, night, rain or a dirty windshield.
 import argparse
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from dataclasses import dataclass, field
 
 # confidence class enum from ModelDataV2.ConfidenceClass (red, yellow, green)
@@ -159,7 +160,11 @@ def mean(xs: Iterable[float]) -> float:
   return sum(xs) / len(xs) if xs else 0.0
 
 
-def to_geojson(segments: list[Segment], max_points: int = 50) -> dict:
+def iso_utc(utc_s: float | None) -> str | None:
+  return None if utc_s is None else datetime.fromtimestamp(utc_s, UTC).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def to_geojson(segments: list[Segment], max_points: int = 50, to_utc: Callable[[float], float | None] | None = None) -> dict:
   features = []
   for seg in segments:
     pts = seg.samples
@@ -186,6 +191,9 @@ def to_geojson(segments: list[Segment], max_points: int = 50) -> dict:
         "samples": len(pts),
         "t_start": round(pts[0].t, 2),
         "t_end": round(pts[-1].t, 2),
+        # t_start/t_end are device log time; these are UTC from GNSS time, None when there was no usable GNSS time
+        "utc_start": iso_utc(to_utc(pts[0].t)) if to_utc else None,
+        "utc_end": iso_utc(to_utc(pts[-1].t)) if to_utc else None,
         # simplestyle properties, so geojson.io and similar viewers color the line
         "stroke": CLASS_COLORS[cls],
         "stroke-width": 4,
@@ -201,24 +209,34 @@ def summarize(geojson: dict) -> dict[str, float]:
   return totals
 
 
-def read_openpilot_log(identifier: str) -> tuple[list[ModelFrame], list[GpsFix]]:
-  """Reads modelV2 and GPS messages from an openpilot route, segment or log file."""
-  from openpilot.tools.lib.logreader import LogReader
+def read_openpilot_log(identifier: str) -> tuple[list[ModelFrame], list[GpsFix], Callable[[float], float | None]]:
+  """Reads modelV2 and GPS messages from an openpilot route, segment or log file.
 
-  frames, fixes_ext, fixes_int = [], [], []
+  Returns the model frames, the usable GPS fixes and a function mapping log time (s) to UTC (s) fitted from GNSS time.
+  GPS goes through the OSINT toolkit's per-source normalization, which knows that Qualcomm fixes carry no
+  horizontalAccuracy and checks hasFix and impossible jumps.
+  """
+  from openpilot.tools.lib.logreader import LogReader
+  from openpilot.tools.osint.common import gnss, timebase
+
+  frames, raw_fixes = [], {"gpsLocationExternal": [], "gpsLocation": []}
   for msg in LogReader(identifier):
     which = msg.which()
-    t = msg.logMonoTime * 1e-9
     if which == "modelV2":
       m = msg.modelV2
-      frames.append(ModelFrame(t, list(m.laneLineProbs), list(m.roadEdgeStds), m.confidence.raw))
-    elif which in ("gpsLocationExternal", "gpsLocation"):
-      g = getattr(msg, which)
-      if (g.latitude == 0.0 and g.longitude == 0.0) or g.horizontalAccuracy > MAX_GPS_ACCURACY:
-        continue
-      (fixes_ext if which == "gpsLocationExternal" else fixes_int).append(GpsFix(t, g.latitude, g.longitude, g.speed))
+      frames.append(ModelFrame(msg.logMonoTime * 1e-9, list(m.laneLineProbs), list(m.roadEdgeStds), m.confidence.raw))
+    elif which in raw_fixes:
+      raw_fixes[which].append(gnss.normalize(which, msg.logMonoTime, getattr(msg, which)))
+
   # the external receiver is the better one when a device has both
-  return frames, fixes_ext or fixes_int
+  chosen = raw_fixes["gpsLocationExternal"] or raw_fixes["gpsLocation"]
+  kept, drops = gnss.filter_fixes(sorted(chosen, key=lambda f: f.mono_s), max_h_acc=MAX_GPS_ACCURACY)
+  if any(drops.values()):
+    print(f"{identifier}: dropped GPS fixes {drops}")
+  if not frames:
+    print(f"{identifier}: WARNING no modelV2 messages. They are only in rlogs, not qlogs; pass rlog files.")
+  tb = timebase.fit_timebase(kept)
+  return frames, [GpsFix(f.mono_s, f.lat, f.lon, f.speed) for f in kept], tb.utc
 
 
 def read_samples_json(path: str) -> tuple[list[ModelFrame], list[GpsFix]]:
@@ -240,10 +258,14 @@ def main(argv: list[str] | None = None) -> None:
 
   features = []
   for identifier in args.logs:
-    frames, fixes = read_samples_json(identifier) if args.json else read_openpilot_log(identifier)
+    if args.json:
+      frames, fixes = read_samples_json(identifier)
+      to_utc = None
+    else:
+      frames, fixes, to_utc = read_openpilot_log(identifier)
     samples = build_samples(frames, fixes)
     print(f"{identifier}: {len(frames)} model frames, {len(fixes)} GPS fixes, {len(samples)} usable samples")
-    features += to_geojson(segment_samples(samples, args.segment_m))["features"]
+    features += to_geojson(segment_samples(samples, args.segment_m), to_utc=to_utc)["features"]
 
   geojson = {"type": "FeatureCollection", "features": features}
   with open(args.output, "w") as f:
