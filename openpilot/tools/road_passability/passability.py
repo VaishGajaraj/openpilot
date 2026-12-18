@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""
+Road passability map from openpilot drives.
+
+Uses the driving model's own confidence (lane line visibility, road edge
+certainty and the model's confidence class) together with GPS to build a
+GeoJSON map of road segments. Segments where the model struggles to see
+the road are flagged for a person to review: after a flood, landslide or
+earthquake these are candidates for blocked or damaged roads.
+
+This is a triage aid, not ground truth. A low score can also mean an
+unmarked rural road, night, rain or a dirty windshield.
+"""
+import argparse
+import json
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+
+# confidence class enum from ModelDataV2.ConfidenceClass (red, yellow, green)
+CONFIDENCE_SCORE = {0: 0.0, 1: 0.5, 2: 1.0}
+
+# road edge std (m) at or below which the edge counts as fully certain, and at or above which it counts as unknown
+EDGE_STD_GOOD = 0.3
+EDGE_STD_BAD = 1.5
+
+SCORE_WEIGHTS = (0.4, 0.4, 0.2)  # lane visibility, edge certainty, confidence class
+GOOD_THRESHOLD = 0.65
+POOR_THRESHOLD = 0.35
+CLASS_COLORS = {"good": "#2e7d32", "degraded": "#f9a825", "poor": "#c62828"}
+
+MIN_SPEED = 1.0          # m/s, frames slower than this are skipped (parked or creeping)
+MAX_GPS_GAP = 2.0        # s, no position is interpolated across a longer gap
+MAX_GPS_ACCURACY = 50.0  # m, fixes worse than this are dropped
+EARTH_RADIUS = 6371000.0
+
+
+@dataclass
+class GpsFix:
+  t: float  # seconds
+  lat: float
+  lon: float
+  speed: float  # m/s
+
+
+@dataclass
+class ModelFrame:
+  t: float  # seconds
+  lane_line_probs: list[float]  # 4 lines: left-left, left, right, right-right
+  road_edge_stds: list[float]  # 2 edges: left, right
+  confidence: int  # 0 red, 1 yellow, 2 green
+
+
+@dataclass
+class Sample:
+  t: float
+  lat: float
+  lon: float
+  speed: float
+  lane_visibility: float
+  edge_certainty: float
+  confidence: float
+  score: float
+
+
+@dataclass
+class Segment:
+  samples: list[Sample] = field(default_factory=list)
+  length_m: float = 0.0
+
+
+def clip(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+  return max(lo, min(hi, x))
+
+
+def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+  p1, p2 = math.radians(lat1), math.radians(lat2)
+  dp, dl = p2 - p1, math.radians(lon2 - lon1)
+  a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+  return 2 * EARTH_RADIUS * math.asin(math.sqrt(a))
+
+
+def frame_scores(frame: ModelFrame) -> tuple[float, float, float, float]:
+  """Returns (lane_visibility, edge_certainty, confidence, score), each in [0, 1]."""
+  # the two lines bounding the ego lane are the ones that matter
+  inner = frame.lane_line_probs[1:3] if len(frame.lane_line_probs) >= 3 else frame.lane_line_probs
+  lane_visibility = clip(max(inner, default=0.0))
+
+  # the better of the two edges; one visible edge is enough to know where the road is
+  best_std = min(frame.road_edge_stds, default=EDGE_STD_BAD)
+  edge_certainty = clip((EDGE_STD_BAD - best_std) / (EDGE_STD_BAD - EDGE_STD_GOOD))
+
+  confidence = CONFIDENCE_SCORE.get(frame.confidence, 0.5)
+  w_lane, w_edge, w_conf = SCORE_WEIGHTS
+  score = w_lane * lane_visibility + w_edge * edge_certainty + w_conf * confidence
+  return lane_visibility, edge_certainty, confidence, score
+
+
+def classify(score: float) -> str:
+  if score >= GOOD_THRESHOLD:
+    return "good"
+  if score >= POOR_THRESHOLD:
+    return "degraded"
+  return "poor"
+
+
+def interpolate_fix(fixes: list[GpsFix], t: float, start: int) -> tuple[GpsFix | None, int]:
+  """Position at time t, linearly interpolated between bracketing fixes. fixes must be sorted by time.
+  start is a search hint; returns the hint to use for the next (later) t."""
+  i = start
+  while i + 1 < len(fixes) and fixes[i + 1].t <= t:
+    i += 1
+  if i + 1 >= len(fixes) or fixes[i].t > t:
+    return None, i
+  a, b = fixes[i], fixes[i + 1]
+  if b.t - a.t > MAX_GPS_GAP:
+    return None, i
+  f = (t - a.t) / (b.t - a.t) if b.t > a.t else 0.0
+  return GpsFix(t, a.lat + f * (b.lat - a.lat), a.lon + f * (b.lon - a.lon), a.speed + f * (b.speed - a.speed)), i
+
+
+def build_samples(frames: Iterable[ModelFrame], fixes: Iterable[GpsFix]) -> list[Sample]:
+  fixes = sorted(fixes, key=lambda g: g.t)
+  samples = []
+  hint = 0
+  for frame in sorted(frames, key=lambda m: m.t):
+    pos, hint = interpolate_fix(fixes, frame.t, hint)
+    if pos is None or pos.speed < MIN_SPEED:
+      continue
+    lane, edge, conf, score = frame_scores(frame)
+    samples.append(Sample(frame.t, pos.lat, pos.lon, pos.speed, lane, edge, conf, score))
+  return samples
+
+
+def segment_samples(samples: list[Sample], segment_m: float) -> list[Segment]:
+  """Cuts the drive into pieces of about segment_m meters, also cutting where the GPS track has a gap."""
+  segments: list[Segment] = []
+  cur = Segment()
+  for s in samples:
+    if cur.samples:
+      prev = cur.samples[-1]
+      if s.t - prev.t > MAX_GPS_GAP:
+        segments.append(cur)
+        cur = Segment()
+      else:
+        cur.length_m += haversine(prev.lat, prev.lon, s.lat, s.lon)
+    cur.samples.append(s)
+    if cur.length_m >= segment_m:
+      segments.append(cur)
+      # the next segment starts where this one ends, so the line on the map has no gaps
+      cur = Segment(samples=[s])
+  if len(cur.samples) > 1:
+    segments.append(cur)
+  return [seg for seg in segments if len(seg.samples) > 1]
+
+
+def mean(xs: Iterable[float]) -> float:
+  xs = list(xs)
+  return sum(xs) / len(xs) if xs else 0.0
+
+
+def to_geojson(segments: list[Segment], max_points: int = 50) -> dict:
+  features = []
+  for seg in segments:
+    pts = seg.samples
+    step = max(1, math.ceil(len(pts) / max_points))
+    coords = [[round(p.lon, 7), round(p.lat, 7)] for p in pts[::step]]
+    if pts[::step][-1] is not pts[-1]:
+      coords.append([round(pts[-1].lon, 7), round(pts[-1].lat, 7)])
+    # the 10th percentile score, so a short bad patch isn't averaged away
+    scores = sorted(p.score for p in pts)
+    p10 = scores[int(0.1 * (len(scores) - 1))]
+    cls = classify(p10)
+    features.append({
+      "type": "Feature",
+      "geometry": {"type": "LineString", "coordinates": coords},
+      "properties": {
+        "class": cls,
+        "score": round(p10, 3),
+        "mean_score": round(mean(scores), 3),
+        "lane_visibility": round(mean(p.lane_visibility for p in pts), 3),
+        "edge_certainty": round(mean(p.edge_certainty for p in pts), 3),
+        "model_confidence": round(mean(p.confidence for p in pts), 3),
+        "mean_speed_mps": round(mean(p.speed for p in pts), 2),
+        "length_m": round(seg.length_m, 1),
+        "samples": len(pts),
+        "t_start": round(pts[0].t, 2),
+        "t_end": round(pts[-1].t, 2),
+        # simplestyle properties, so geojson.io and similar viewers color the line
+        "stroke": CLASS_COLORS[cls],
+        "stroke-width": 4,
+      },
+    })
+  return {"type": "FeatureCollection", "features": features}
+
+
+def summarize(geojson: dict) -> dict[str, float]:
+  totals = dict.fromkeys(CLASS_COLORS, 0.0)
+  for f in geojson["features"]:
+    totals[f["properties"]["class"]] += f["properties"]["length_m"]
+  return totals
+
+
+def read_openpilot_log(identifier: str) -> tuple[list[ModelFrame], list[GpsFix]]:
+  """Reads modelV2 and GPS messages from an openpilot route, segment or log file."""
+  from openpilot.tools.lib.logreader import LogReader
+
+  frames, fixes_ext, fixes_int = [], [], []
+  for msg in LogReader(identifier):
+    which = msg.which()
+    t = msg.logMonoTime * 1e-9
+    if which == "modelV2":
+      m = msg.modelV2
+      frames.append(ModelFrame(t, list(m.laneLineProbs), list(m.roadEdgeStds), m.confidence.raw))
+    elif which in ("gpsLocationExternal", "gpsLocation"):
+      g = getattr(msg, which)
+      if (g.latitude == 0.0 and g.longitude == 0.0) or g.horizontalAccuracy > MAX_GPS_ACCURACY:
+        continue
+      (fixes_ext if which == "gpsLocationExternal" else fixes_int).append(GpsFix(t, g.latitude, g.longitude, g.speed))
+  # the external receiver is the better one when a device has both
+  return frames, fixes_ext or fixes_int
+
+
+def read_samples_json(path: str) -> tuple[list[ModelFrame], list[GpsFix]]:
+  """Reads {"frames": [{t, lane_line_probs, road_edge_stds, confidence}], "gps": [{t, lat, lon, speed}]}."""
+  with open(path) as f:
+    data = json.load(f)
+  frames = [ModelFrame(d["t"], d["lane_line_probs"], d["road_edge_stds"], d["confidence"]) for d in data["frames"]]
+  fixes = [GpsFix(d["t"], d["lat"], d["lon"], d["speed"]) for d in data["gps"]]
+  return frames, fixes
+
+
+def main(argv: list[str] | None = None) -> None:
+  parser = argparse.ArgumentParser(description="Build a road passability GeoJSON map from openpilot drives.")
+  parser.add_argument("logs", nargs="+", help="openpilot routes, segments or rlog/qlog files (or JSON files with --json)")
+  parser.add_argument("-o", "--output", default="road_passability.geojson", help="output GeoJSON path")
+  parser.add_argument("--segment-m", type=float, default=100.0, help="road segment length in meters")
+  parser.add_argument("--json", action="store_true", help="inputs are JSON sample files instead of openpilot logs")
+  args = parser.parse_args(argv)
+
+  features = []
+  for identifier in args.logs:
+    frames, fixes = read_samples_json(identifier) if args.json else read_openpilot_log(identifier)
+    samples = build_samples(frames, fixes)
+    print(f"{identifier}: {len(frames)} model frames, {len(fixes)} GPS fixes, {len(samples)} usable samples")
+    features += to_geojson(segment_samples(samples, args.segment_m))["features"]
+
+  geojson = {"type": "FeatureCollection", "features": features}
+  with open(args.output, "w") as f:
+    json.dump(geojson, f)
+
+  totals = summarize(geojson)
+  print(f"wrote {len(features)} segments to {args.output}")
+  for cls, length in totals.items():
+    print(f"  {cls:>8}: {length / 1000:.2f} km")
+
+
+if __name__ == "__main__":
+  main()
