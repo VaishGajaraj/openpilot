@@ -63,14 +63,43 @@ class CameraModel:
     return u, v
 
 
+def infer_device(device_type: str | None, sensor: str | None, camera: str, video_size: tuple[int, int]) -> tuple[str, str] | None:
+  """The DEVICE_CAMERAS key for a log without (or with partial) device information, from the video's native size.
+
+  Logs without initData (2018 EON logs such as comma2k19) give no device type, and old camera states give no
+  sensor. Candidates consistent with what is known whose `camera` has exactly video_size are kept; the answer is
+  returned only if they all share one set of intrinsics (e.g. 1164x874 is only the EON 'neo'), else None."""
+  from openpilot.common.transformations.camera import DEVICE_CAMERAS
+  if camera not in _CAM_ATTR or camera == 'qcamera':
+    return None
+  dt = device_type if device_type and device_type != 'unknown' else None
+  sn = sensor if sensor and sensor != 'unknown' else None
+  cands = []
+  for (d, s), cfg in DEVICE_CAMERAS.items():
+    if (dt and d != dt) or (sn and s != sn):
+      continue
+    c = getattr(cfg, _CAM_ATTR[camera])
+    if c.width and (c.width, c.height) == (int(video_size[0]), int(video_size[1])):
+      cands.append(((d, s), (c.width, c.height, c.focal_length)))
+  if not cands or len({i for _, i in cands}) != 1:
+    return None
+  known = [k for k, _ in cands if 'unknown' not in k]
+  return (known or [k for k, _ in cands])[0]
+
+
 def camera_model(device_type: str, sensor: str, camera: str = 'fcamera', video_size: tuple[int, int] | None = None) -> CameraModel:
-  """Intrinsics for (device_type, sensor, camera), rescaled to video_size if given (handles OS04C10 binning and qcamera)."""
+  """Intrinsics for (device_type, sensor, camera), rescaled to video_size if given (handles OS04C10 binning and qcamera).
+
+  If (device_type, sensor) is not a known pair and video_size is given, the device is inferred from the video size
+  when that is unambiguous (infer_device): a 2018 EON log has no initData, and its 1164x874 video identifies it."""
   from openpilot.common.transformations.camera import DEVICE_CAMERAS
   key = (str(device_type), str(sensor))
-  if key not in DEVICE_CAMERAS:
-    raise KeyError(f'no camera intrinsics for device_type={device_type!r} sensor={sensor!r}; known: {sorted(DEVICE_CAMERAS)}')
   if camera not in _CAM_ATTR:
     raise KeyError(f'unknown camera {camera!r}; expected one of {sorted(_CAM_ATTR)}')
+  if key not in DEVICE_CAMERAS and video_size is not None:
+    key = infer_device(device_type, sensor, camera, video_size) or key
+  if key not in DEVICE_CAMERAS:
+    raise KeyError(f'no camera intrinsics for device_type={device_type!r} sensor={sensor!r}; known: {sorted(DEVICE_CAMERAS)}')
   cfg = getattr(DEVICE_CAMERAS[key], _CAM_ATTR[camera])
   if not cfg.width:
     raise KeyError(f'device {device_type!r} has no {camera}')

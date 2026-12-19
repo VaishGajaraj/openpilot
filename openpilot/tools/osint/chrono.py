@@ -14,9 +14,29 @@ style shadow chronolocation).
 
 Outputs are worded as "consistent with" / "needs explanation"; nothing here
 declares a recording authentic or fake.
+
+Exit codes: 0 every check passed (shadow-solve: a window was found); 1 a check
+needs a look (WARN), or shadow-solve found no window; 2 a check needs
+explanation (FAIL), or bad input, or the frame, bookmark or time was not found;
+3 no usable GNSS time (and --allow-system-clock not given).
+
+Receiver time. Besides the decoded GPS fixes (gpsLocationExternal), u-blox
+rlogs carry the receiver's own time messages: NAV-PVT inside ubloxRaw (UTC to
+the nanosecond, validity bits, GPS time of week) and RXM-RAWX decoded into
+ubloxGnss.measurementReport (GPS week, receiver time of week, leap seconds and
+whether the receiver has confirmed them). fit compares their UTC with the
+fitted timebase (GNSS_RAW_TIME) and their GPS-UTC leap seconds with the IERS
+value for the date (GNSS_LEAP_SECONDS). On the real recordings the raw epochs
+agree with the fit to within 0.03-0.08 s (comma2k19 2018 and both 2021 CI
+drives), so an edit of the decoded GPS time alone stands out.
+
+Legacy (2018) logs: no initData, and frame times come from the camera state's
+end-of-frame time (FrameRef.time_basis 'camera_eof', +0.05 s uncertainty, added
+to the timebase uncertainty in every per-frame output).
 """
 import argparse
 import bisect
+import calendar
 import itertools
 import json
 import math
@@ -24,6 +44,7 @@ import os
 import re
 import struct
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -32,7 +53,7 @@ from openpilot.tools.osint.common import TOOLKIT_VERSION, camera, evidence, expo
 from openpilot.tools.osint.common.report import Check, Report, Status
 
 TOOL = 'chrono'
-TOOL_VERSION = f'{TOOLKIT_VERSION}+chrono.1'
+TOOL_VERSION = f'{TOOLKIT_VERSION}+chrono.2'
 
 EXIT_NO_TIME = 3
 NO_TIME_MSG = ('no usable GNSS time; refusing to fall back to the device clock ' +
@@ -48,6 +69,18 @@ GNSS_CONTINUOUS_GAP_S = 2.0
 SLOPE_WARN_PPM = 200.0
 NAV_PVT_VALID_MIN = 0.90
 BREAK_NEAR_S = 15.0
+SLOPE_K_SIGMA = 3.0
+# raw receiver epochs vs the fit of decoded fixes: real drives agree within 0.03-0.08 s (max 0.082 s on comma2k19,
+# 0.075 s on CI drive A, 0.037 s on CI drive B); 0.5 s is far outside that and half the smallest whole-second edit
+RAW_TIME_TOL_S = 0.5
+RAW_TIME_MIN_OVER = 3  # epochs past RAW_TIME_TOL_S that make GNSS_RAW_TIME FAIL (0.3 s of 10 Hz NAV-PVT)
+GPS_EPOCH_UNIX = 315964800  # 1980-01-06T00:00:00Z
+GPS_WEEK_S = 604800
+# GPS-UTC (leap seconds) from IERS Bulletin C: TAI-UTC minus 19 s. No leap second has been inserted since
+# 2016-12-31; IERS Bulletin C 69 (January 2025) announced none at the end of June 2025, so the table is
+# known to be complete up to LEAP_TABLE_VALID_UNTIL.
+GPS_UTC_LEAP = (('2009-01-01', 15), ('2012-07-01', 16), ('2015-07-01', 17), ('2017-01-01', 18))
+LEAP_TABLE_VALID_UNTIL = '2025-12-31'
 # GNSS UTC outside this range is receiver garbage (e.g. unresolved time after a cold start), not a time claim
 PLAUSIBLE_UTC_MS = (1_262_304_000_000, 4_102_444_800_000)  # 2010-01-01 .. 2100-01-01
 # rough, sensor-dependent absolute exposure levels (log2 grey / (integ_lines * gain))
@@ -69,6 +102,8 @@ SHADOW_NOTES = [
   'other clues or the scene to choose between windows',
   'sloped ground and non-vertical objects bias a measured shadow azimuth; widen --tol when unsure',
 ]
+# real example: the comma2k19 San Francisco segment (2018-08-02, 09:15 PDT) is under marine fog, with no shadows at all
+DIRECT_SUN_NOTE = 'shadow directions apply only in direct sunlight: check the frame for overcast or fog before measuring shadows'
 EXPOSURE_CAVEAT = 'tunnels, parking structures, headlights and street lighting cause this; heuristic prompt to look, not evidence'
 
 
@@ -76,7 +111,6 @@ EXPOSURE_CAVEAT = 'tunnels, parking structures, headlights and street lighting c
 
 UBX_SYNC = b'\xb5\x62'
 NAV_PVT = (0x01, 0x07)
-NAV_PVT_LEN = 92
 _MAX_UBX_PAYLOAD = 8192
 
 
@@ -87,11 +121,6 @@ def ubx_checksum(data: bytes) -> tuple[int, int]:
     a = (a + x) & 0xFF
     b = (b + a) & 0xFF
   return a, b
-
-
-def ubx_pack(cls: int, mid: int, payload: bytes) -> bytes:
-  body = bytes([cls, mid]) + struct.pack('<H', len(payload)) + payload
-  return UBX_SYNC + body + bytes(ubx_checksum(body))
 
 
 class UbxFramer:
@@ -142,54 +171,132 @@ class NavPvtEpoch:
   t_acc_ns: int
   flags2: int
   utc: str | None
+  itow_ms: int = 0
+  nano: int = 0
+  fix_type: int = 0
+  flags: int = 0
+  num_sv: int = 0
+  utc_s: float | None = None  # UTC with the nanosecond field, None if the date/time fields are unusable
 
 
 def decode_nav_pvt(payload: bytes) -> NavPvtEpoch | None:
-  """Decode the time fields of a NAV-PVT payload (u-blox M8 interface description)."""
-  if len(payload) < 23:
+  """Decode the time and fix fields of a NAV-PVT payload (u-blox M8 receiver description, UBX-NAV-PVT):
+  iTOW U4 @0, year U2 @4, month..sec U1 @6..10, valid X1 @11, tAcc U4 @12, nano I4 @16, fixType U1 @20,
+  flags X1 @21, flags2 X1 @22, numSV U1 @23."""
+  if len(payload) < 24:
     return None
-  try:
-    from openpilot.system.ubloxd.ubx import Ubx
-    if len(payload) >= NAV_PVT_LEN:
-      p = Ubx.NavPvt.from_bytes(bytes(payload[:NAV_PVT_LEN]))
-      utc = f'{p.year:04d}-{p.month:02d}-{p.day:02d}T{p.hour:02d}:{p.min:02d}:{p.sec:02d}Z'
-      return NavPvtEpoch(int(p.valid), int(p.t_acc), int(p.flags2), utc)
-  except Exception:
-    pass
-  year, month, day, hour, minute, sec, valid, t_acc = struct.unpack_from('<HBBBBBBI', payload, 4)
+  itow, year, month, day, hour, minute, sec, valid, t_acc, nano, fix_type, flags, flags2, num_sv = \
+    struct.unpack_from('<IHBBBBBBIiBBBB', payload, 0)
   utc = f'{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{sec:02d}Z'
-  return NavPvtEpoch(valid, t_acc, payload[22], utc)
+  utc_s = None
+  if 1980 <= year <= 2200 and 1 <= month <= 12 and 1 <= day <= 31 and hour < 24 and minute < 60 and sec <= 60:
+    utc_s = calendar.timegm((year, month, day, hour, minute, sec)) + nano * 1e-9
+  return NavPvtEpoch(valid, t_acc, flags2, utc, itow, nano, fix_type, flags, num_sv, utc_s)
+
+
+@dataclass
+class RawEpoch:
+  """One receiver time epoch from the raw u-blox messages."""
+  mono_s: float
+  kind: str               # 'nav-pvt' or 'rawx'
+  utc_s: float | None     # UTC the receiver reported for this epoch
+  confirmed: bool         # NAV-PVT: validDate & validTime & fullyResolved; RAWX: leapSecValid
+  leap_s: int | None      # GPS-UTC the receiver used
+
+
+def published_leap_s(utc_s: float) -> int | None:
+  """GPS-UTC in seconds from IERS Bulletin C for a UTC time, None outside 2009-01-01..LEAP_TABLE_VALID_UNTIL."""
+  if utc_s > timebase.parse_iso_utc(LEAP_TABLE_VALID_UNTIL + 'T23:59:59Z'):
+    return None
+  out = None
+  for day, n in GPS_UTC_LEAP:
+    if utc_s >= timebase.parse_iso_utc(day + 'T00:00:00Z'):
+      out = n
+  return out
+
+
+def _nav_pvt_leap(ep: NavPvtEpoch) -> int | None:
+  """GPS-UTC implied by NAV-PVT: GPS time of week (iTOW) minus the UTC time of week."""
+  if ep.utc_s is None or (ep.valid & 0x07) != 0x07:
+    return None
+  utc_tow = (ep.utc_s - GPS_EPOCH_UNIX) % GPS_WEEK_S
+  d = (ep.itow_ms / 1000.0 - utc_tow + GPS_WEEK_S / 2) % GPS_WEEK_S - GPS_WEEK_S / 2
+  return round(d)
+
+
+def receiver_epochs(drive: logio.Drive) -> tuple[list[RawEpoch], dict | None]:
+  """Re-read the segments that contain ubloxRaw or ubloxGnss and return (raw epochs, NAV-PVT statistics or None)."""
+  segs = [s for s in drive.segments if s.service_counts.get('ubloxRaw') or s.service_counts.get('ubloxGnss')]
+  framer = UbxFramer()
+  out: list[RawEpoch] = []
+  pvts: list[NavPvtEpoch] = []
+  for s in segs:
+    rr = logio.read_log(s.log_path)
+    for mono, w, inner in logio.iter_timed(rr.events):
+      if w == 'ubloxRaw':
+        for cls, mid, payload in framer.feed(bytes(inner)):
+          if (cls, mid) != NAV_PVT:
+            continue
+          ep = decode_nav_pvt(payload)
+          if ep is None:
+            continue
+          pvts.append(ep)
+          out.append(RawEpoch(mono / 1e9, 'nav-pvt', ep.utc_s, (ep.valid & 0x07) == 0x07, _nav_pvt_leap(ep)))
+      elif w == 'ubloxGnss' and inner.which() == 'measurementReport':
+        mr = inner.measurementReport
+        week, tow, leap = int(mr.gpsWeek), float(mr.rcvTow), int(mr.leapSeconds)
+        utc = GPS_EPOCH_UNIX + week * GPS_WEEK_S + tow - leap if week > 0 else None
+        out.append(RawEpoch(mono / 1e9, 'rawx', utc, bool(mr.receiverStatus.leapSecValid), leap if week > 0 else None))
+  nav = None
+  if any(s.service_counts.get('ubloxRaw') for s in segs):
+    n = len(pvts)
+    n_valid = sum(1 for e in pvts if (e.valid & 0x07) == 0x07)
+    nav = {
+      'n_epochs': n,
+      'n_valid': n_valid,
+      'valid_fraction': (n_valid / n) if n else None,
+      'median_t_acc_ns': float(np.median([e.t_acc_ns for e in pvts])) if n else None,
+      'n_confirmed_date_time': sum(1 for e in pvts if (e.flags2 & 0xC0) == 0xC0),
+      'n_gnss_fix_ok': sum(1 for e in pvts if e.flags & 0x01),
+      'fix_types': {str(k): v for k, v in sorted(Counter(e.fix_type for e in pvts).items())},
+      'bad_checksums': framer.bad_checksum,
+      'skipped_bytes': framer.skipped_bytes,
+      'valid_definition': 'valid bits validDate & validTime & fullyResolved (0x07)',
+    }
+  return out, nav
 
 
 def nav_pvt_stats(drive: logio.Drive) -> dict | None:
-  """Re-read segments that contain ubloxRaw and summarise NAV-PVT time validity; None if there is no ubloxRaw."""
-  segs = [s for s in drive.segments if s.service_counts.get('ubloxRaw')]
-  if not segs:
-    return None
-  framer = UbxFramer()
-  epochs: list[NavPvtEpoch] = []
-  for s in segs:
-    rr = logio.read_log(s.log_path)
-    for _, w, inner in logio.iter_timed(rr.events):
-      if w != 'ubloxRaw':
-        continue
-      for cls, mid, payload in framer.feed(bytes(inner)):
-        if (cls, mid) == NAV_PVT:
-          ep = decode_nav_pvt(payload)
-          if ep is not None:
-            epochs.append(ep)
-  n = len(epochs)
-  n_valid = sum(1 for e in epochs if (e.valid & 0x07) == 0x07)
-  return {
-    'n_epochs': n,
-    'n_valid': n_valid,
-    'valid_fraction': (n_valid / n) if n else None,
-    'median_t_acc_ns': float(np.median([e.t_acc_ns for e in epochs])) if n else None,
-    'n_confirmed_date_time': sum(1 for e in epochs if (e.flags2 & 0xC0) == 0xC0),
-    'bad_checksums': framer.bad_checksum,
-    'skipped_bytes': framer.skipped_bytes,
-    'valid_definition': 'valid bits validDate & validTime & fullyResolved (0x07)',
-  }
+  """Summary of NAV-PVT time validity; None if there is no ubloxRaw."""
+  return receiver_epochs(drive)[1]
+
+
+def raw_time_stats(epochs: list[RawEpoch], tb: timebase.Timebase) -> dict:
+  """Per message kind: residuals of the receiver's UTC against the fitted timebase, confirmation and leap seconds."""
+  out = {}
+  for kind in ('nav-pvt', 'rawx'):
+    eps = [e for e in epochs if e.kind == kind]
+    if not eps:
+      continue
+    res = []
+    for e in eps:
+      t = tb.utc(e.mono_s) if e.utc_s is not None else None
+      if t is not None and extrapolation_s(tb, e.mono_s) <= GNSS_CONTINUOUS_GAP_S:
+        res.append(e.utc_s - t)
+    r = np.array(res)
+    leaps = Counter(e.leap_s for e in eps if e.leap_s is not None)
+    out[kind] = {
+      'n_epochs': len(eps),
+      'n_confirmed': sum(1 for e in eps if e.confirmed),
+      'n_compared': len(res),
+      'median_residual_s': float(np.median(r)) if len(r) else None,
+      'max_abs_residual_s': float(np.max(np.abs(r))) if len(r) else None,
+      'p95_abs_residual_s': float(np.percentile(np.abs(r), 95)) if len(r) else None,
+      'n_over_tol': int(np.sum(np.abs(r) > RAW_TIME_TOL_S)) if len(r) else 0,
+      'leap_seconds': {str(k): v for k, v in sorted(leaps.items())},
+      'first_utc': timebase.iso_utc(next(e.utc_s for e in eps if e.utc_s is not None)) if any(e.utc_s for e in eps) else None,
+    }
+  return out
 
 
 # ---------------------------------------------------------------- shared helpers
@@ -207,17 +314,25 @@ def _route_start_mono_s(drive: logio.Drive) -> float | None:
   return None
 
 
+def frame_table(drive: logio.Drive, cam: str) -> list[frames.FrameRef]:
+  """The camera's frame table: its own EncodeIdx service, or the single 2018 EncodeIdx service filtered to the
+  encoder type that wrote this camera's video (frames.camera_entries)."""
+  return frames.build_frame_table(frames.camera_entries(drive.encode, cam), cam)
+
+
 def segment_ranges(drive: logio.Drive) -> dict[int, tuple[float, float]]:
   """{seg_num: (mono_start_s, mono_end_s)}.
 
   initData is written once at logger start and repeated in every segment, so a
-  segment's first logMonoTime can be far earlier than its content. EncodeIdx
-  entries (tagged with their log segment) give the real span when present.
+  segment's first logMonoTime can be far earlier than its content. The video
+  frame times (frame tables of every camera, tagged with their segment) give the
+  real span when present; 2018 logs mix several encoders in one EncodeIdx
+  service, so raw EncodeIdx entries are not used directly.
   """
   enc: dict[int, list[int]] = {}
-  for entries in drive.encode.values():
-    for e in entries:
-      enc.setdefault(e.log_seg, []).append(e.ts_sof or e.mono)
+  for cam in frames.CAMERA_ENCODE_SERVICE:
+    for f in frame_table(drive, cam):
+      enc.setdefault(f.seg_num, []).append(f.ts_sof)
   out: dict[int, tuple[float, float]] = {}
   prev_end = None
   for s in drive.segments:
@@ -312,9 +427,15 @@ def timebase_breaks(tb: timebase.Timebase) -> list[tuple[float, float]]:
   return out
 
 
-def clock_check(tb: timebase.Timebase, cmp: dict, route_start_s: float | None) -> list[Check]:
-  """CLOCK_AGREEMENT: device wall clock vs GNSS timebase."""
+def clock_check(tb: timebase.Timebase, cmp: dict, route_start_s: float | None, n_clocks: int | None = None) -> list[Check]:
+  """CLOCK_AGREEMENT: device wall clock vs GNSS timebase. n_clocks: clocks samples in the logs (None: unknown)."""
   th = {'agree_s': CLOCK_AGREE_S, 'step_s': CLOCK_STEP_S, 'early_window_s': EARLY_STEP_WINDOW_S}
+  if n_clocks == 0:
+    return [Check('CLOCK_AGREEMENT', Status.SKIP, 'no clocks service in the logs: the device wall clock cannot be compared', thresholds=th)]
+  if tb.source == 'system-clock':
+    # the timebase is the wall clock itself: comparing them would always "agree" (GNSS_RAW_TIME compares it to the receiver)
+    return [Check('CLOCK_AGREEMENT', Status.SKIP, 'the timebase is the device wall clock itself; nothing independent to compare',
+                  thresholds=th)]
   if not cmp['n']:
     return [Check('CLOCK_AGREEMENT', Status.SKIP, 'no clocks samples overlap the timebase', thresholds=th)]
   checks: list[Check] = []
@@ -371,6 +492,8 @@ def initdata_check(tb: timebase.Timebase, drive: logio.Drive) -> tuple[Check, fl
             'and is repeated in every segment')
   init = drive.init
   t0 = drive.segments[0].first_mono if drive.segments else None
+  if init is None and any(s.legacy for s in drive.segments):
+    return Check('INITDATA_WALLTIME', Status.SKIP, 'no initData: 2018-format logs did not repeat it in every segment', thresholds=th), None
   if init is None or t0 is None or init.wall_time_ns <= 0:
     return Check('INITDATA_WALLTIME', Status.SKIP, 'no initData wall time', thresholds=th), None
   ref = tb.utc(t0 / 1e9)
@@ -438,12 +561,16 @@ def timebase_checks(tb: timebase.Timebase) -> list[Check]:
     if n.startswith('TIMEBASE_BREAK'):
       checks.append(Check('TIMEBASE_BREAK', Status.WARN, n, thresholds={'step_s': timebase.BREAK_STEP_S, 'persist': timebase.BREAK_PERSIST},
                           caveat='device suspend or out-of-order segments'))
-  th = {'max_ppm': SLOPE_WARN_PPM}
-  if abs(tb.drift_ppm) > SLOPE_WARN_PPM:
-    checks.append(Check('SLOPE', Status.WARN, f'monotonic clock drift {tb.drift_ppm:+.0f} ppm vs GNSS', evidence={'drift_ppm': tb.drift_ppm},
+  th = {'max_ppm': SLOPE_WARN_PPM, 'k_sigma': SLOPE_K_SIGMA}
+  sig = drift_sigma_ppm(tb)
+  ev = {'drift_ppm': tb.drift_ppm, 'drift_sigma_ppm': sig}
+  pm = '' if sig is None else f' ± {sig:.0f}'
+  if abs(tb.drift_ppm) - SLOPE_K_SIGMA * (sig or 0.0) > SLOPE_WARN_PPM:
+    checks.append(Check('SLOPE', Status.WARN, f'monotonic clock drift {tb.drift_ppm:+.0f}{pm} ppm vs GNSS', evidence=ev,
                         thresholds=th, caveat='crystal drift is normally under 50 ppm; large values suggest a bad fit or edited timestamps'))
   else:
-    checks.append(Check('SLOPE', Status.PASS, f'drift {tb.drift_ppm:+.1f} ppm', evidence={'drift_ppm': tb.drift_ppm}, thresholds=th))
+    checks.append(Check('SLOPE', Status.PASS, f'drift {tb.drift_ppm:+.1f}{pm} ppm', evidence=ev, thresholds=th,
+                        caveat='' if sig is None or sig < 50 else 'the fitted span is short, so the drift is poorly determined'))
   if 'QCOM_LEAP_HARDCODED' in tb.flags:
     checks.append(Check('QCOM_LEAP_HARDCODED', Status.INFO, 'Qualcomm GNSS UTC uses a hard-coded leap-second count; uncertainty set to ±1 s'))
   if 'FEW_PAIRS' in tb.flags:
@@ -454,10 +581,22 @@ def timebase_checks(tb: timebase.Timebase) -> list[Check]:
   return checks
 
 
+def drift_sigma_ppm(tb: timebase.Timebase) -> float | None:
+  """Approximate 1-sigma of the drift of the longest piece: MAD-scaled residual over the span, sqrt(12 / n) for evenly
+  spread pairs (the least-squares slope error; Theil-Sen is close to it for normal residuals)."""
+  if not tb.pieces:
+    return None
+  p = max(tb.pieces, key=lambda p: p.mono_end_s - p.mono_start_s)
+  span = p.mono_end_s - p.mono_start_s
+  if span <= 0 or p.n_pairs < 3:
+    return None
+  return float(timebase.MAD_SCALE * max(p.mad_s, 1e-4) * math.sqrt(12.0 / p.n_pairs) / span * 1e6)
+
+
 def nav_pvt_check(stats: dict | None) -> Check:
   th = {'min_valid_fraction': NAV_PVT_VALID_MIN}
   if stats is None:
-    return Check('GNSS_TIME_VALIDITY', Status.SKIP, 'no ubloxRaw in the logs (rlog only)', thresholds=th)
+    return Check('GNSS_TIME_VALIDITY', Status.SKIP, 'no ubloxRaw in the logs (it is only in rlogs)', thresholds=th)
   if not stats['n_epochs']:
     return Check('GNSS_TIME_VALIDITY', Status.SKIP, 'ubloxRaw present but no NAV-PVT epochs decoded', evidence=stats, thresholds=th)
   frac = stats['valid_fraction']
@@ -467,6 +606,103 @@ def nav_pvt_check(stats: dict | None) -> Check:
     return Check('GNSS_TIME_VALIDITY', Status.WARN, f'GNSS_TIME_UNCONFIRMED: {msg}', evidence=stats, thresholds=th,
                  caveat='the receiver itself did not vouch for its UTC on these epochs (e.g. just after a cold start)')
   return Check('GNSS_TIME_VALIDITY', Status.PASS, msg, evidence=stats, thresholds=th)
+
+
+def leap_check(epochs: list[RawEpoch]) -> Check:
+  """GNSS_LEAP_SECONDS: the GPS-UTC offset the receiver applied vs the IERS value for the date."""
+  th = {'table': [list(x) for x in GPS_UTC_LEAP], 'table_valid_until': LEAP_TABLE_VALID_UNTIL}
+  used = [(e.leap_s, e.utc_s) for e in epochs if e.leap_s is not None and e.utc_s is not None]
+  if not used:
+    return Check('GNSS_LEAP_SECONDS', Status.SKIP, 'no receiver leap-second information (needs ubloxRaw NAV-PVT or ubloxGnss RXM-RAWX)',
+                 thresholds=th)
+  want = published_leap_s(used[0][1])
+  got = Counter(n for n, _ in used)
+  ev = {'receiver_leap_s': {str(k): v for k, v in sorted(got.items())}, 'published_leap_s': want,
+        'date': timebase.iso_utc(used[0][1])[:10]}
+  if want is None:
+    return Check('GNSS_LEAP_SECONDS', Status.INFO, f'receiver GPS-UTC {got.most_common(1)[0][0]} s; the date is outside the leap-second ' +
+                 f'table (2009-01-01..{LEAP_TABLE_VALID_UNTIL}), not verified', evidence=ev, thresholds=th)
+  bad = {k: v for k, v in got.items() if k != want}
+  if bad:
+    return Check('GNSS_LEAP_SECONDS', Status.WARN, f'receiver applied GPS-UTC {sorted(bad)} s on {sum(bad.values())} epoch(s); the ' +
+                 f'IERS value for {ev["date"]} is {want} s, so its UTC is off by whole seconds there', evidence=ev, thresholds=th,
+                 caveat='a receiver that has not yet decoded the leap-second count uses its firmware default')
+  return Check('GNSS_LEAP_SECONDS', Status.PASS, f'receiver GPS-UTC {want} s on {len(used)} epochs matches IERS Bulletin C for {ev["date"]}',
+               evidence=ev, thresholds=th)
+
+
+def raw_validity_check(nav: dict | None, raw: dict, leap: Check) -> Check:
+  """GNSS_TIME_VALIDITY: NAV-PVT validity bits when ubloxRaw is logged, else whether RXM-RAWX had confirmed the leap seconds."""
+  if nav is not None or 'rawx' not in raw:
+    return nav_pvt_check(nav)
+  st = raw['rawx']
+  th = {'min_valid_fraction': NAV_PVT_VALID_MIN}
+  frac = st['n_confirmed'] / st['n_epochs']
+  msg = f'{st["n_confirmed"]} of {st["n_epochs"]} RXM-RAWX epochs had a receiver-confirmed leap-second count (leapSecValid)'
+  if frac >= NAV_PVT_VALID_MIN:
+    return Check('GNSS_TIME_VALIDITY', Status.PASS, msg, evidence=st, thresholds=th)
+  if leap.status == Status.PASS:
+    return Check('GNSS_TIME_VALIDITY', Status.INFO, f'{msg}; the count it assumed equals the IERS value for the date ' +
+                 '(GNSS_LEAP_SECONDS), so its UTC is not affected', evidence=st, thresholds=th,
+                 caveat='typical in the first minutes after a cold start: the leap-second count is broadcast only every 12.5 min')
+  return Check('GNSS_TIME_VALIDITY', Status.WARN, f'GNSS_TIME_UNCONFIRMED: {msg}', evidence=st, thresholds=th,
+               caveat='without a confirmed leap-second count the receiver UTC can be off by whole seconds')
+
+
+def fix_basis_check(drive: logio.Drive, nav: dict | None) -> Check | None:
+  """GNSS_FIX_BASIS: when the receiver never logged its fix flag (2018 logs), fixes are judged by evidence; the receiver's
+  own NAV-PVT gnssFixOK, when logged, corroborates or contradicts that judgement."""
+  if drive.gps_fix_basis != 'evidence':
+    return None
+  n_fix = sum(1 for f in drive.gps if f.has_fix)
+  msg = (f'{drive.gps_service} never logged its fix flag; {n_fix} of {len(drive.gps)} fixes judged as fixes by accuracy, satellites ' +
+         'and agreement with neighbours')
+  ev = {'n_fixes': len(drive.gps), 'n_judged_fix': n_fix}
+  if not nav or not nav['n_epochs']:
+    return Check('GNSS_FIX_BASIS', Status.INFO, msg, evidence=ev)
+  ok = nav['n_gnss_fix_ok'] / nav['n_epochs']
+  judged = n_fix / max(len(drive.gps), 1)
+  ev.update(nav_pvt_fix_ok=nav['n_gnss_fix_ok'], nav_pvt_epochs=nav['n_epochs'], nav_pvt_fix_types=nav['fix_types'])
+  msg += f'; the receiver\'s raw NAV-PVT reports gnssFixOK on {nav["n_gnss_fix_ok"]} of {nav["n_epochs"]} epochs'
+  if judged - ok > 0.1:
+    return Check('GNSS_FIX_BASIS', Status.WARN, msg, evidence=ev, thresholds={'max_fraction_gap': 0.1},
+                 caveat='positions the receiver itself did not mark as fixes were used; see consistency.py')
+  return Check('GNSS_FIX_BASIS', Status.INFO, msg, evidence=ev, thresholds={'max_fraction_gap': 0.1})
+
+
+def raw_time_check(raw: dict, tb: timebase.Timebase | None = None) -> Check:
+  """GNSS_RAW_TIME: UTC of the receiver's own time messages vs the timebase fitted to the decoded GPS fixes.
+
+  With a system-clock timebase (no decoded fixes) the raw messages are the only GNSS time left: the check then reports
+  how far the wall clock is from the receiver, and that decoded GPS is missing although the receiver was logging."""
+  th = {'tol_s': RAW_TIME_TOL_S, 'min_epochs_over_tol': RAW_TIME_MIN_OVER}
+  rows = {k: v for k, v in raw.items() if v['n_compared']}
+  if not rows:
+    return Check('GNSS_RAW_TIME', Status.SKIP, 'no raw receiver time epochs inside the fitted timebase ' +
+                 '(needs ubloxRaw NAV-PVT or ubloxGnss RXM-RAWX)', evidence=raw, thresholds=th)
+  if tb is not None and tb.source == 'system-clock':
+    k, v = next(iter(rows.items()))
+    off = -v['median_residual_s']
+    # the system-clock timebase claims +-uncertainty_s; a wall clock further than that from the receiver's own UTC
+    # contradicts the times chrono would otherwise report (e.g. decoded GPS removed and the wall clock set)
+    st = Status.FAIL if abs(off) > tb.uncertainty_s else Status.WARN
+    return Check('GNSS_RAW_TIME', st, f'no usable decoded GPS fixes, but the receiver logged {v["n_epochs"]} raw {k} time epochs: ' +
+                 f'the device wall clock differs from the receiver UTC by {off:+.2f} s', evidence=raw,
+                 thresholds={'system_clock_uncertainty_s': tb.uncertainty_s},
+                 caveat='decoded GPS missing while the receiver was running: ubloxd was not running, or the fixes were removed')
+  # a single raw epoch off is not enough (no real drive has one past 0.09 s, but one bad message should not FAIL a drive);
+  # RAW_TIME_MIN_OVER epochs past the tolerance means part of the fit is off, however short (e.g. an edited tail)
+  bad = {k: v for k, v in rows.items() if abs(v['median_residual_s']) > RAW_TIME_TOL_S or v['n_over_tol'] >= RAW_TIME_MIN_OVER}
+  desc = ', '.join(f'{k} {v["n_compared"]} epochs median {v["median_residual_s"] * 1000:+.0f} ms' for k, v in rows.items())
+  if bad:
+    k, v = next(iter(bad.items()))
+    return Check('GNSS_RAW_TIME', Status.FAIL, f'decoded GPS time disagrees with the receiver\'s raw {k} time: median ' +
+                 f'{v["median_residual_s"]:+.2f} s, {v["n_over_tol"]} of {v["n_compared"]} epochs off by more than {RAW_TIME_TOL_S:.1f} s',
+                 evidence=raw, thresholds=th,
+                 caveat='the decoded fixes (gpsLocationExternal) were edited without re-encoding the raw receiver messages, logs ' +
+                 'from different drives were combined, or ubloxd mis-decoded the time')
+  return Check('GNSS_RAW_TIME', Status.PASS, f'raw receiver time agrees with the fit within {RAW_TIME_TOL_S:.1f} s ({desc})', evidence=raw, thresholds=th,
+               caveat='raw and decoded time come from the same receiver: this detects edits of the decoded GPS alone, not spoofing')
 
 
 def cmd_fit(args) -> int:
@@ -483,14 +719,24 @@ def cmd_fit(args) -> int:
     checks.append(Check('GNSS_TIME_IMPLAUSIBLE', Status.WARN, f'{n_implausible} GNSS fix(es) with UTC outside 2010..2100 ignored',
                         evidence={'n_dropped': n_implausible}, thresholds={'utc_ms_range': list(PLAUSIBLE_UTC_MS)},
                         caveat='usually unresolved receiver time just after a cold start'))
-  cchecks = clock_check(tb, cmp, start)
+  for s in drive.segments:
+    if s.read.truncated:
+      checks.append(Check('LOG_TRUNCATED', Status.WARN, f'segment {s.seg_num} log is truncated: times cover only its readable part',
+                          scope=f'segment {s.seg_num}', evidence={'path': s.log_path, 'events_parsed': s.read.events_parsed},
+                          caveat='power loss truncates the last segment too; see evidence.py inventory'))
+  cchecks = clock_check(tb, cmp, start, len(drive.clocks))
   checks += cchecks
   ic, idelta = initdata_check(tb, drive)
   checks.append(ic)
   checks.append(gnss_jump_check(tb, drive.gps))
-  nav = nav_pvt_stats(drive)
-  nc = nav_pvt_check(nav)
-  checks.append(nc)
+  epochs, nav = receiver_epochs(drive)
+  raw = raw_time_stats(epochs, tb)
+  lc = leap_check(epochs)
+  nc = raw_validity_check(nav, raw, lc)
+  checks += [nc, lc, raw_time_check(raw, tb)]
+  fb = fix_basis_check(drive, nav)
+  if fb is not None:
+    checks.append(fb)
   if nc.status == Status.WARN and 'GNSS_TIME_UNCONFIRMED' not in tb.flags:
     tb.flags.append('GNSS_TIME_UNCONFIRMED')
 
@@ -513,6 +759,7 @@ def cmd_fit(args) -> int:
     'clock_comparison': cmp,
     'initdata_delta_s': idelta,
     'nav_pvt': nav,
+    'receiver_time': raw,
     'segments': seg_rows,
     'report': rep.to_dict(),
     'limitations': list(LIMITATIONS),
@@ -547,24 +794,35 @@ def fit_summary(tb: timebase.Timebase, clock_checks: list[Check], idelta: float 
   return '; '.join(parts)
 
 
-FRAME_HEADER = ['camera', 'seg_num', 'frame_idx', 'frame_id', 'keyframe', 'mono_sof_s', 'utc_iso', 'utc_s', 'uncertainty_s']
+FRAME_HEADER = ['camera', 'seg_num', 'frame_idx', 'frame_id', 'keyframe', 'mono_sof_s', 'time_basis', 'utc_iso', 'utc_s', 'uncertainty_s',
+                'extrapolated_s']
+
+
+def frame_uncertainty_s(tb: timebase.Timebase, f: frames.FrameRef) -> float:
+  """Timebase uncertainty plus the frame time's own (0 with EncodeIdx timestampSof; up to one frame period or the log
+  lag for the 2018 fallbacks)."""
+  return tb.uncertainty_s + f.time_unc_s
 
 
 def frame_rows(drive: logio.Drive, tb: timebase.Timebase, cam: str) -> list[list]:
-  """One row per FrameRef. Frame time comes from EncodeIdx timestampSof, never from frame index * 1/20 s."""
-  table = frames.build_frame_table(drive.encode.get(frames.CAMERA_ENCODE_SERVICE[cam], []), cam)
+  """One row per FrameRef. Frame time comes from EncodeIdx timestampSof (or, on 2018 logs, the camera state of the same
+  frameId), never from frame index * 1/20 s. keyframe is empty when the encoder did not log keyframe flags."""
   rows = []
-  for f in table:
+  for f in frame_table(drive, cam):
     m = f.ts_sof / 1e9
     u = tb.utc(m)
-    rows.append([f.camera, f.seg_num, f.frame_idx, f.frame_id, int(f.keyframe), f'{m:.9f}',
-                 timebase.iso_utc(u) if u is not None else '', f'{u:.3f}' if u is not None else '', f'{tb.uncertainty_s:.3f}'])
+    ext = extrapolation_s(tb, m)
+    rows.append([f.camera, f.seg_num, f.frame_idx, f.frame_id, int(f.keyframe) if f.encoder_meta else '', f'{m:.9f}', f.time_basis,
+                 timebase.iso_utc(u) if u is not None else '', f'{u:.3f}' if u is not None else '',
+                 f'{frame_uncertainty_s(tb, f):.3f}', f'{ext:.1f}' if math.isfinite(ext) else ''])
   return rows
 
 
 def write_frames_csv(path: str, drive: logio.Drive, tb: timebase.Timebase, cam: str) -> int:
   rows = frame_rows(drive, tb, cam)
-  export.write_csv(path, FRAME_HEADER, rows, identifiers=privacy.collect_identifiers(drive.init, drive.car_vin))
+  if not rows:
+    print(f'note: no {cam} EncodeIdx in these logs; {path} has a header only', file=sys.stderr)
+  export.write_csv(path, FRAME_HEADER, rows, identifiers=privacy.collect_identifiers(drive.init, drive.car_vin, drive.route))
   return len(rows)
 
 
@@ -578,15 +836,17 @@ def cmd_when(args) -> int:
     print(NO_TIME_MSG, file=sys.stderr)
     return EXIT_NO_TIME
   what = ''
+  extra_unc = 0.0
   if args.frame is not None:
     seg, idx = args.frame
-    table = frames.build_frame_table(drive.encode.get(frames.CAMERA_ENCODE_SERVICE[args.camera], []), args.camera)
+    table = frame_table(drive, args.camera)
     f = frames.find_frame(table, seg, idx)
     if f is None:
       print(f'frame {seg}:{idx} not found in {args.camera} EncodeIdx', file=sys.stderr)
       return 2
     mono = f.ts_sof / 1e9
-    what = f'{args.camera} {seg}:{idx} (frameId {f.frame_id})'
+    extra_unc = f.time_unc_s
+    what = f'{args.camera} {seg}:{idx} (frameId {f.frame_id}, time from {f.time_basis})'
   elif args.bookmark is not None:
     if not 0 <= args.bookmark < len(drive.bookmarks):
       print(f'bookmark {args.bookmark} not found ({len(drive.bookmarks)} bookmarks in route)', file=sys.stderr)
@@ -595,13 +855,13 @@ def cmd_when(args) -> int:
     what = f'bookmark {args.bookmark}'
   else:
     mono = float(args.mono)
-    what = f'mono {mono:.3f} s'
+    what = 'logMonoTime'
   u = tb.utc(mono)
   if u is None:
     print(f'{what} at mono {mono:.3f} s is outside the timebase (more than {timebase.MAX_EXTRAPOLATE_S:.0f} s from any fit)',
           file=sys.stderr)
     return 2
-  print(f'{timebase.iso_utc(u)} ± {tb.uncertainty_s:.2f} s ({tb.source}, {_n_pairs(tb)} pairs)')
+  print(f'{timebase.iso_utc(u)} ± {tb.uncertainty_s + extra_unc:.2f} s ({tb.source}, {_n_pairs(tb)} pairs)')
   print(f'  {what}, mono {mono:.9f} s', file=sys.stderr)
   ext = extrapolation_s(tb, mono)
   if ext > 0:
@@ -666,8 +926,22 @@ def _latest_calib(calib: list, mono_ns: int):
   return calib[i - 1] if i > 0 else None
 
 
+def video_size(drive: logio.Drive, cam: str, seg: int) -> tuple[int, int] | None:
+  """(width, height) of the segment's video for this camera, None without the file or ffprobe. The size identifies the
+  camera when the logs do not (2018 logs have no initData; 1164x874 is the EON road camera)."""
+  sf = drive.route.segment(seg) if drive.route is not None else None
+  path = sf.files.get(cam) if sf is not None else None
+  if not path:
+    return None
+  try:
+    info = frames.ffprobe_stream(path)
+  except RuntimeError:
+    return None
+  return (int(info['width']), int(info['height'])) if info['width'] and info['height'] else None
+
+
 def sun_for_frame(drive: logio.Drive, tb: timebase.Timebase, seg: int, idx: int, cam: str) -> dict | None:
-  table = frames.build_frame_table(drive.encode.get(frames.CAMERA_ENCODE_SERVICE[cam], []), cam)
+  table = frame_table(drive, cam)
   f = frames.find_frame(table, seg, idx)
   if f is None:
     return None
@@ -675,12 +949,13 @@ def sun_for_frame(drive: logio.Drive, tb: timebase.Timebase, seg: int, idx: int,
   u = tb.utc(mono)
   fixes, _ = gnss.filter_fixes(drive.gps)
   fx = gnss.interpolate(fixes, mono)
-  out: dict = {'frame': {'camera': cam, 'seg_num': seg, 'frame_idx': idx, 'frame_id': f.frame_id, 'mono_sof_s': mono},
+  out: dict = {'frame': {'camera': cam, 'seg_num': seg, 'frame_idx': idx, 'frame_id': f.frame_id, 'mono_sof_s': mono,
+                         'time_basis': f.time_basis, 'time_uncertainty_s': f.time_unc_s},
                'timebase': {'source': tb.source, 'uncertainty_s': tb.uncertainty_s, 'n_pairs': _n_pairs(tb)}}
   if u is None or fx is None:
     out['error'] = 'no UTC for this frame' if u is None else 'no GNSS position at this frame'
     return out
-  out.update(sun_at(u, fx.lat, fx.lon, tb.uncertainty_s))
+  out.update(sun_at(u, fx.lat, fx.lon, frame_uncertainty_s(tb, f)))
   out['position_h_acc_m'] = fx.h_acc_m
   course, course_sigma = gnss.course_at(fixes, mono)
   calib = _latest_calib(drive.calib, f.ts_sof)
@@ -697,8 +972,9 @@ def sun_for_frame(drive: logio.Drive, tb: timebase.Timebase, seg: int, idx: int,
   rel_el = out['sun_el_deg'] + pitch_down
   model = None
   model_err = None
+  size = video_size(drive, cam, seg)
   try:
-    model = camera.camera_model(drive.device_type or '', drive.sensor or '', cam)
+    model = camera.camera_model(drive.device_type or '', drive.sensor or '', cam, size)
   except KeyError as e:
     model_err = str(e)
   offs = camera_offsets(rel_az, out['sun_el_deg'], pitch_down)
@@ -720,6 +996,8 @@ def sun_for_frame(drive: logio.Drive, tb: timebase.Timebase, seg: int, idx: int,
   out['sun_pixel'] = None if pix is None else [pix[0], pix[1]]
   out['shadow_side'] = side if out['shadow_length_ratio'] is not None else None
   out['extrapolated_s'] = extrapolation_s(tb, mono)
+  if out['shadow_length_ratio'] is not None:
+    out['shadow_note'] = DIRECT_SUN_NOTE
   out['shadow_rel_deg'] = float(geo.wrap180(out['shadow_az_deg'] - cam_az))
   return out
 
@@ -727,7 +1005,7 @@ def sun_for_frame(drive: logio.Drive, tb: timebase.Timebase, seg: int, idx: int,
 def _print_sun(d: dict) -> None:
   print(f'UTC {d["utc"]} at {d["lat"]:.6f}, {d["lon"]:.6f}')
   unc = d.get('time_uncertainty_s') or 0.0
-  az_sp = f' (±{d["sun_az_spread_deg"] / 2:.2f} for ±{unc:.2f} s)' if unc else ''
+  az_sp = f' (±{d["sun_az_spread_deg"] / 2:.3f} for ±{unc:.2f} s)' if unc else ''
   print(f'sun azimuth {d["sun_az_deg"]:.2f} deg{az_sp}, elevation {d["sun_el_deg"]:.2f} deg (refraction-corrected), {d["day_phase"]}')
   ratio = d['shadow_length_ratio']
   if ratio is None:
@@ -748,6 +1026,8 @@ def _print_sun(d: dict) -> None:
     print(f'sun is {abs(d["rel_az_deg"]):.1f} ± {d["rel_az_sigma_deg"]:.1f} deg to the {pos} of the optical axis, {view}')
     if d['shadow_side'] is not None:
       print(f'shadows of vertical objects point to {d["shadow_az_deg"]:.0f} deg ({d["shadow_side"]})')
+    if d.get('shadow_note'):
+      print(f'note: {d["shadow_note"]}')
     if cam['model'] and cam['model']['fisheye']:
       print('note: fisheye camera approximated as pinhole; pixel and in-view results are approximate')
   if d.get('note'):
@@ -922,14 +1202,21 @@ def cmd_exposure(args) -> int:
                                                                   'median_integ_lines': r.median_integ}, thresholds=th, caveat=EXPOSURE_CAVEAT))
   n_meas = sum(1 for r in rows if r.proxy is not None and r.sun_el is not None)
   if not n_meas:
-    checks.append(Check('EXPOSURE_VS_SUN', Status.SKIP, 'no segment has both camera exposure data and a sun position', thresholds=th))
+    if not drive.camera_states:
+      why = 'no road camera states (narrowRoadCameraState) in the logs'
+    elif all(r.proxy is None for r in rows):
+      why = (f'{len(drive.camera_states)} camera states, but none logs gain and measured grey (e.g. 2018-format logs record only ' +
+             'integration lines), so brightness cannot be estimated')
+    else:
+      why = 'no segment with camera exposure data has a GNSS position and UTC'
+    checks.append(Check('EXPOSURE_VS_SUN', Status.SKIP, why, thresholds=th))
   elif not checks:
     checks.append(Check('EXPOSURE_VS_SUN', Status.PASS, f'camera exposure consistent with sun elevation in {n_meas} segment(s)', thresholds=th))
   csv_rows = [[r.seg_num, timebase.iso_utc(r.utc_mid) if r.utc_mid is not None else '', _opt(r.lat, 6), _opt(r.lon, 6), _opt(r.sun_el, 2),
                solar.day_phase(r.sun_el) if r.sun_el is not None else '', _opt(r.median_gain, 3), _opt(r.median_integ, 1),
                _opt(r.median_grey, 4), _opt(r.proxy, 3), r.flag] for r in rows]
   if args.csv:
-    export.write_csv(args.csv, EXPOSURE_HEADER, csv_rows, identifiers=privacy.collect_identifiers(drive.init, drive.car_vin))
+    export.write_csv(args.csv, EXPOSURE_HEADER, csv_rows, identifiers=privacy.collect_identifiers(drive.init, drive.car_vin, drive.route))
   rep = Report(TOOL, TOOL_VERSION, {'night_el': args.night_el, 'day_el': args.day_el, 'night_proxy': args.night_proxy,
                                     'day_proxy': args.day_proxy, 'allow_system_clock': args.allow_system_clock, 'prefer': args.prefer},
                _inputs(drive), checks, list(LIMITATIONS),

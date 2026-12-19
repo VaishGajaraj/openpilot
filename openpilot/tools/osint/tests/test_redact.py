@@ -1,773 +1,909 @@
-import bz2
+"""redact.py on real recordings only (see common/realdata.py and conftest.py).
+
+Sources: the 2018 comma2k19 segment (Toyota RAV4, San Francisco: no initData, legacy u-blox GPS without a fix flag,
+the dongle id in the folder name and in every swaglog line, Android telephony log, the VIN broadcast on CAN), real CI
+drives A and B (January 2021, San Diego: carParams with the real VIN, u-blox GPS; B starts without a fix) and the
+model replay (no GPS). Tamper tests change copies of these recordings the way a forger would.
+"""
 import csv
+import glob
 import hashlib
-import io
+import itertools
 import json
 import os
 import re
 import shutil
-import struct
-import xml.etree.ElementTree as ET
-from collections import Counter
 
 import pytest
-import zstandard
 
-from openpilot.cereal import log
-from openpilot.tools.osint import redact
+from openpilot.tools.osint import evidence as evidence_tool
+from openpilot.tools.osint import geolocate, redact
+from openpilot.tools.osint.common import frames, geo, realdata, segments
 from openpilot.tools.osint.common import evidence as ev
-from openpilot.tools.osint.common import fixtures as fx
-from openpilot.tools.osint.common import frames, geo, gnss, segments
 from openpilot.tools.osint.common.logio import iter_timed, load_drive, read_log
 
-HAVE_FFMPEG = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
-needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason='ffmpeg/ffprobe not installed')
-
-SPEC = fx.DriveSpec(sensitive=True, n_segments=3, seg_len_s=30.0, speed_mps=10.0, ublox_gnss=True)
-SECRETS = ['0123456789abcdef', 'SERIAL123456', 'octo-tester', 'SN98765432', 'SOM42', SPEC.vin, 'TestTel', SPEC.route_id]
-BASE = ['--trim-m', '100', '--exclude-last-gps', '100']
-N_VIDEO = 40
-
-
-def _cabin_event(mono_ns: int):
-  e = log.Event.new_message()
-  e.logMonoTime = mono_ns
-  c = e.init('cabinCameraState')
-  c.frameId = 1
-  return e
+SEED = 'real-data-test-seed-0001'
+C2K19_DONGLE = realdata.C2K19_ROUTE.split('|')[0]          # b0c9d2329ad1606b, only in the folder name and swaglog
+C2K19_ROUTE_NAME = realdata.C2K19_ROUTE.split('|')[1]      # 2018-08-02--08-34-47
+# The VIN the 2018 RAV4 broadcasts on bus 0 every ~1.5 s: opendbc toyota_2017 VIN_PART_1/2/3 (0x580, 0x581, 0x582).
+C2K19_CAN_VIN = '2T3DFREVXHW665004'
+C2K19_VIN_ADDRS = (0x580, 0x581, 0x582)
+TOYOTA_2017_DBC = ('dbc', 'generator', 'toyota', '_toyota_2017.dbc')
+# serving-cell identity in the 2018 Android telephony log (RILJ DATA_REGISTRATION_STATE: TAC 14452, cell id 21142534)
+C2K19_CELL_STRINGS = (b'21142534', b'01429c07', b'REGISTRATION_STATE')
+TRIM_M = 500.0
 
 
-def build_src(root: str, spec: fx.DriveSpec = SPEC, video: bool = True) -> str:
-  segs = fx.drive_events(spec)
-  for n, evs in enumerate(segs):
-    t0 = spec.mono0_s + n * spec.seg_len_s
-    for k in range(3):
-      e = _cabin_event(round((t0 + 1 + k) * 1e9))
-      i = next(j for j, x in enumerate(evs) if x.logMonoTime > e.logMonoTime and x.which() != 'initData')
-      evs.insert(i, e)
-  fx.write_route(root, spec, segs, kinds=('rlog', 'qlog'))
-  if video:
-    for n in range(spec.n_segments):
-      d = os.path.join(root, f'{spec.route_id}--{n}')
-      fx.make_ts(os.path.join(d, 'qcamera.ts'), N_VIDEO, audio=True)
-      fx.make_hevc(os.path.join(d, 'fcamera.hevc'), N_VIDEO)
-      shutil.copyfile(os.path.join(d, 'fcamera.hevc'), os.path.join(d, 'dcamera.hevc'))
-  return root
+# ---------------------------------------------------------------- helpers
+
+def run(*argv) -> int:
+  return redact.main([str(a) for a in argv])
 
 
-def decompressed(path: str) -> bytes:
-  with open(path, 'rb') as f:
-    raw = f.read()
-  if raw.startswith(b'\x28\xb5\x2f\xfd'):
-    with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True) as r:
-      return r.read()
-  if raw.startswith(b'BZh'):
-    return bz2.decompress(raw)
-  return raw
+def redact_route(src, out, *extra, seed=SEED) -> int:
+  return run('logs', src, out, '--seed', seed, *extra)
 
 
-def all_files(d: str) -> list[str]:
-  return sorted(os.path.join(dp, f) for dp, _, fs in os.walk(d) for f in fs)
-
-
-def log_files(d: str) -> list[str]:
-  return [p for p in all_files(d) if p.endswith(('rlog.zst', 'qlog.zst', 'rlog', 'qlog', 'rlog.bz2', 'qlog.bz2'))]
-
-
-def service_counts(d: str) -> Counter:
-  c: Counter = Counter()
-  for p in log_files(d):
-    c.update(e.which() for e in read_log(p).events)
-  return c
-
-
-def output_fixes(d: str) -> list[gnss.GpsFix]:
-  out = []
-  for p in log_files(d):
-    for mono, w, g in iter_timed(read_log(p).events):
-      if w in ('gpsLocationExternal', 'gpsLocation'):
-        out.append(gnss.normalize(w, mono, g))
-  return out
-
-
-def redaction(d: str) -> dict:
+def record(d) -> dict:
   with open(os.path.join(d, redact.REDACTION), encoding='utf-8') as f:
     return json.load(f)
 
 
-def run_logs(src: str, out: str, *extra: str, seed: str = 's1') -> int:
-  return redact.main(['logs', src, out, '--seed', seed, *BASE, *extra])
+def files(d) -> list[str]:
+  return sorted(p for p in glob.glob(os.path.join(str(d), '**', '*'), recursive=True) if os.path.isfile(p))
+
+
+def out_log(d, kind='rlog') -> str:
+  (p,) = glob.glob(os.path.join(str(d), '*', f'{kind}.zst'))
+  return p
+
+
+def file_bytes(p) -> bytes:
+  return realdata.raw_log_bytes(p) if p.endswith(('.zst', '.bz2')) else open(p, 'rb').read()
+
+
+def timed(path):
+  return list(iter_timed(read_log(path).events))
+
+
+def svc_counts(path) -> dict[str, int]:
+  out: dict[str, int] = {}
+  for _, w, _ in timed(path):
+    out[w] = out.get(w, 0) + 1
+  return out
+
+
+def positions(path) -> list[tuple[float, float, float]]:
+  """(mono s, lat, lon) of every GPS event of a log."""
+  return [(mono / 1e9, float(m.latitude), float(m.longitude)) for mono, w, m in timed(path) if w in ('gpsLocationExternal', 'gpsLocation')]
+
+
+def iso3779_check_digit(vin: str) -> str:
+  """Check digit of a 17-character VIN: transliteration and weights of 49 CFR 565.15 (US NHTSA)."""
+  tr = {**{str(i): i for i in range(10)}, **dict(zip('ABCDEFGH', range(1, 9), strict=True)), **dict(zip('JKLMN', range(1, 6), strict=True)),
+        'P': 7, 'R': 9, **dict(zip('STUVWXYZ', range(2, 10), strict=True))}
+  w = (8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2)
+  r = sum(tr[c] * k for c, k in zip(vin, w, strict=True)) % 11
+  return 'X' if r == 10 else str(r)
+
+
+def car_vin(src) -> str:
+  for _, w, m in timed(out_log_or_src(src)):
+    if w == 'carParams':
+      return str(m.carVin)
+  raise AssertionError('no carParams')
+
+
+def out_log_or_src(d) -> str:
+  (p,) = [p for p in files(d) if os.path.basename(p).startswith('rlog')]
+  return p
+
+
+# ---------------------------------------------------------------- shared real-data runs (module scope: run once)
+
+@pytest.fixture(scope='module')
+def c2k(_c2k19_master):
+  return str(_c2k19_master)
 
 
 @pytest.fixture(scope='module')
-def src(tmp_path_factory):
-  return build_src(str(tmp_path_factory.mktemp('src')), video=HAVE_FFMPEG)
+def drive_a(_ci_masters):
+  return str(_ci_masters['A'])
 
 
 @pytest.fixture(scope='module')
-def out_s1(src, tmp_path_factory):
-  out = str(tmp_path_factory.mktemp('red') / 'out')
-  assert run_logs(src, out, *(['--keep-video'] if HAVE_FFMPEG else [])) == 0
+def drive_b(_ci_masters):
+  return str(_ci_masters['B'])
+
+
+@pytest.fixture(scope='module')
+def c2k_survey(c2k):
+  return redact.survey_logs(segments.resolve_inputs([c2k]))
+
+
+@pytest.fixture(scope='module')
+def a_survey(drive_a):
+  return redact.survey_logs(segments.resolve_inputs([drive_a]))
+
+
+@pytest.fixture(scope='module')
+def c2k_pub(c2k, tmp_path_factory):
+  out = str(tmp_path_factory.mktemp('c2k_pub') / 'out')
+  assert redact_route(c2k, out, '--keep-video') == 0
   return out
 
 
 @pytest.fixture(scope='module')
-def orig_fixes(src):
-  fixes, _ = gnss.filter_fixes(load_drive(segments.resolve_inputs([src]), services={'gps'}).gps)
-  return fixes
+def c2k_int(c2k, tmp_path_factory):
+  out = str(tmp_path_factory.mktemp('c2k_int') / 'out')
+  assert redact_route(c2k, out, '--level', 'internal') == 0
+  return out
 
 
-# ---------------------------------------------------------------- logs
-
-def test_no_identifiers_in_any_output(out_s1):
-  files = all_files(out_s1)
-  assert any(p.endswith('rlog.zst') for p in files) and any(p.endswith('qlog.zst') for p in files)
-  for p in files:
-    data = decompressed(p).lower()
-    for s in SECRETS:
-      assert s.lower().encode() not in data, f'{s} found in {os.path.relpath(p, out_s1)}'
-  for p in files:
-    assert SPEC.route_id not in os.path.relpath(p, out_s1)
+@pytest.fixture(scope='module')
+def a_pub(drive_a, tmp_path_factory):
+  out = str(tmp_path_factory.mktemp('a_pub') / 'out')
+  assert redact_route(drive_a, out) == 0
+  return out
 
 
-def test_no_gps_near_start_end_or_last_position(out_s1, orig_fixes):
-  fixes = output_fixes(out_s1)
-  assert len(fixes) > 100
-  protected = [(orig_fixes[0].lat, orig_fixes[0].lon), (orig_fixes[-1].lat, orig_fixes[-1].lon), (SPEC.lat0, SPEC.lon0)]
-  for f in fixes:
-    for lat, lon in protected:
-      assert geo.haversine_m(f.lat, f.lon, lat, lon) > 100.0
-  # the middle of the route survives
-  mid = SPEC.position(SPEC.mono0_s + 45)
-  assert min(geo.haversine_m(f.lat, f.lon, *mid) for f in fixes) < 5.0
+@pytest.fixture(scope='module')
+def a_int(drive_a, tmp_path_factory):
+  out = str(tmp_path_factory.mktemp('a_int') / 'out')
+  assert redact_route(drive_a, out, '--level', 'internal') == 0
+  return out
 
 
-def test_dropped_services_and_counts_match(src, out_s1):
-  before, after = service_counts(src), service_counts(out_s1)
-  assert before['cabinCameraState'] > 0 and before['ubloxGnss'] > 0
-  assert after['cabinCameraState'] == 0
-  assert after['ubloxGnss'] == 0
-  red = redaction(out_s1)
-  ps = red['per_service']
-  for svc in set(before) | set(after):
-    rec = ps.get(svc, {'kept': 0, 'dropped': 0, 'modified': 0})
-    assert rec['kept'] + rec['modified'] == after[svc], svc
-    assert rec['dropped'] == before[svc] - after[svc], svc
-  assert red['gps_removed']['n_points'] == ps['gpsLocationExternal']['dropped'] > 0
-  assert ps['initData']['modified'] == before['initData']
-  assert 'cabinCameraState' in red['policy']['drop_services'] and 'ubloxGnss' in red['policy']['drop_services']
-  assert red['dropped_residual_identifier'] == {}
-  assert 'HardwareSerial' in red['params_removed'] and 'LastGPSPosition' in red['params_removed']
-  assert red['commands_removed'] == 2
+@pytest.fixture(scope='module')
+def b_pub(drive_b, tmp_path_factory):
+  out = str(tmp_path_factory.mktemp('b_pub') / 'out')
+  assert redact_route(drive_b, out) == 0
+  return out
 
 
-def test_public_init_data_is_clean(out_s1):
-  p = [x for x in log_files(out_s1) if x.endswith('rlog.zst')][0]
-  init = next(e.initData for e in read_log(p).events if e.which() == 'initData')
-  assert str(init.dongleId) == ''
-  assert {str(e.key) for e in init.params.entries} <= set(redact.privacy.PUBLIC_PARAM_ALLOWLIST)
-  assert len(init.commands.entries) == 0
-  assert str(init.gitRemote) == 'github.com'
-  assert all('serial' not in str(a) for a in init.kernelArgs)
-  cp = next(e.carParams for e in read_log(p).events if e.which() == 'carParams')
-  assert str(cp.carVin) == '' and len(cp.carFw) == 0
+@pytest.fixture(scope='module')
+def a_geo(drive_a, tmp_path_factory):
+  """geolocate.py track outputs (GeoJSON with per-fix points, GPX, KML) of real drive A."""
+  d = tmp_path_factory.mktemp('a_geo')
+  assert geolocate.main(['track', drive_a, '-o', str(d / 'track'), '--points']) == 0
+  return d
 
 
-@needs_ffmpeg
-def test_video_rules(src, out_s1):
-  red = redaction(out_s1)
-  assert red['video']['written'] is True
-  seg_dirs = sorted(d for d in os.listdir(out_s1) if os.path.isdir(os.path.join(out_s1, d)))
-  for d in seg_dirs:
-    names = set(os.listdir(os.path.join(out_s1, d)))
-    assert 'dcamera.hevc' not in names
-    assert {'qcamera.ts', 'fcamera.hevc'} <= names
-    info = frames.ffprobe_stream(os.path.join(out_s1, d, 'qcamera.ts'))
-    assert info['has_audio'] is False and info['codec_name'] == 'h264'
-  assert frames.ffprobe_stream(os.path.join(src, f'{SPEC.route_id}--0', 'qcamera.ts'))['has_audio'] is True
-  assert ev.sha256_file(os.path.join(out_s1, seg_dirs[0], 'fcamera.hevc')) == \
-         ev.sha256_file(os.path.join(src, f'{SPEC.route_id}--0', 'fcamera.hevc'))
-  # frames recorded inside removed windows are listed, not cut
-  vf = red['video_frames_in_trim_zones']['fcamera']
-  assert vf[0][0] == 0 and vf[0][1] == 0 and vf[0][2] > 100
-  assert vf[-1][0] == 2
+# ---------------------------------------------------------------- what the 2018 log holds, and that it is found
+
+def test_c2k19_gps_survey_uses_ublox_judged_by_evidence(c2k_survey):
+  """The 2018 u-blox stream never sets hasFix/flags; judged by evidence it gives the 10 Hz track (not 1 Hz Android)."""
+  assert c2k_survey.fix_basis == {'gpsLocationExternal': 'evidence', 'gpsLocation': 'evidence'}
+  ublox = [f for f in c2k_survey.fixes if f.service == 'gpsLocationExternal']
+  android = [f for f in c2k_survey.fixes if f.service == 'gpsLocation']
+  assert len(ublox) >= 570 and len(android) <= 30   # 579 u-blox fixes in the 60 s segment, 30 Android
+  dt = sorted(b.mono_s - a.mono_s for a, b in itertools.pairwise(ublox))
+  assert dt[len(dt) // 2] == pytest.approx(0.1, abs=0.01)
+  track = geo.cumulative_distance_m([f.lat for f in ublox], [f.lon for f in ublox])[-1]
+  assert 1000 < track < 1300   # 11-20 m/s for 60 s
 
 
-def test_no_video_by_default(src, tmp_path):
-  out = str(tmp_path / 'o')
-  assert run_logs(src, out) == 0
-  assert not [p for p in all_files(out) if p.endswith(('.hevc', '.ts'))]
-  assert redaction(out)['video']['written'] is False
-  assert 'no video written' in redaction(out)['video']['note']
+def test_c2k19_identifiers_found(c2k, c2k_survey):
+  route = segments.resolve_inputs([c2k])
+  needles = redact.survey_needles(c2k_survey, route)
+  vals = {cls: [] for cls, _ in needles.text}
+  for cls, b in needles.text:
+    vals[cls].append(b.decode())
+  assert C2K19_DONGLE in vals['dongle_id']
+  assert vals['route_id'] == [C2K19_ROUTE_NAME]
+  # the VIN on CAN is a valid ISO 3779 VIN (check digit X) and the three frames carrying it are found
+  assert c2k_survey.can_vins == [C2K19_CAN_VIN]
+  assert iso3779_check_digit(C2K19_CAN_VIN) == C2K19_CAN_VIN[8]
+  assert sorted((src, addr) for src, addr, _ in c2k_survey.can_vin_frames) == [(0, a) for a in C2K19_VIN_ADDRS]
+  assert C2K19_CAN_VIN.lower() in vals['vin']
+  import opendbc
+  with open(os.path.join(os.path.dirname(opendbc.__file__), *TOYOTA_2017_DBC)) as f:
+    dbc = f.read()
+  for n, a in enumerate(C2K19_VIN_ADDRS, 1):
+    assert f'BO_ {a} VIN_PART_{n}:' in dbc
 
 
-def test_output_layout_and_inventory(out_s1):
-  from openpilot.tools.osint import evidence as evidence_tool
-  dirs = [d for d in os.listdir(out_s1) if os.path.isdir(os.path.join(out_s1, d))]
-  assert len(dirs) == 3
-  assert all(re.match(segments.DEVICE_SEG_DIR, d) for d in dirs)
-  routes = segments.discover(out_s1)
-  assert len(routes) == 1 and routes[0].route_id == redaction(out_s1)['route_id']
-  assert evidence_tool.main(['inventory', out_s1, '--no-video']) in (0, 1)
-  man = json.load(open(os.path.join(out_s1, redact.MANIFEST)))
-  assert man['schema'] == 'osint-manifest/1' and man['route_id'] == routes[0].route_id
-  for s in man['segments']:
-    for f in s['files']:
-      assert ev.sha256_file(os.path.join(out_s1, f['relpath'])) == f['sha256']
-  with open(os.path.join(out_s1, redact.MANIFEST_SHA)) as f:
-    assert f.read().split()[0] == ev.sha256_file(os.path.join(out_s1, redact.MANIFEST))
-  led = ev.Ledger(os.path.join(out_s1, redact.CUSTODY))
-  assert led.verify()[0] and led.entries()[0]['action'] == 'derived by redaction'
+def test_find_can_vins_ignores_other_real_frames(c2k):
+  """Of the 175 (bus, address) streams of the real log only the VIN frames match; dropping one part breaks the VIN."""
+  payloads: dict = {}
+  for _, w, m in timed(segments.resolve_inputs([c2k]).segments[0].files['rlog']):
+    if w == 'can':
+      for c in m:
+        s = payloads.setdefault((int(c.src), int(c.address)), set())
+        if len(s) <= redact.CAN_CONST_MAX_PAYLOADS:
+          s.add(bytes(c.dat))
+  assert len(payloads) > 150
+  vins, fr = redact.find_can_vins(payloads)
+  assert vins == [C2K19_CAN_VIN] and len(fr) == 3
+  del payloads[(0, 0x582)]   # without the last character there is no 17-character VIN
+  assert redact.find_can_vins(payloads) == ([], frozenset())
 
 
-def test_redaction_record_has_no_coordinates(src, out_s1):
-  red = redaction(out_s1)
-  assert red['schema'] == redact.SCHEMA
-  txt = json.dumps(red)
-  assert f'{SPEC.lat0:.3f}' not in txt and f'{SPEC.lon0:.3f}' not in txt
-  assert red['policy']['exclude_radii_m'] == [] and red['policy']['exclude_last_gps_m'] == 100.0
-  assert red['seed_check'] == redact.seed_check(b's1')
-  n_orig = sum(len(s.files) for s in segments.resolve_inputs([src]).segments)
-  assert len(red['original']['file_commitments']) == n_orig == (15 if HAVE_FFMPEG else 6)
-  assert red['limitations'] == redact.LIMITATIONS
+# ---------------------------------------------------------------- no identifier anywhere in any output
+
+@pytest.mark.parametrize('which', ['c2k_pub', 'c2k_int', 'a_pub', 'a_int', 'b_pub'])
+def test_no_identifier_in_any_output(which, request, drive_a, drive_b):
+  out = request.getfixturevalue(which)
+  forbidden = [C2K19_DONGLE.encode(), C2K19_ROUTE_NAME.encode(), C2K19_CAN_VIN.encode().lower(), b'2t3dfrev', b'xhw66500',
+               car_vin(drive_a).lower().encode(), car_vin(drive_b).lower().encode(), *[c.lower() for c in C2K19_CELL_STRINGS]]
+  for p in files(out):
+    data = file_bytes(p).lower()
+    assert not [x for x in forbidden if x in data], os.path.relpath(p, out)
+  for p in files(out):
+    assert C2K19_DONGLE not in p and C2K19_ROUTE_NAME not in p
 
 
-def test_determinism_and_seed(src, out_s1, tmp_path):
-  out2 = str(tmp_path / 'again')
-  assert run_logs(src, out2, *(['--keep-video'] if HAVE_FFMPEG else [])) == 0
-  a, b = redaction(out_s1), redaction(out2)
-  assert a['outputs'] == b['outputs']
-  assert ev.sha256_file(os.path.join(out_s1, redact.REDACTION)) == ev.sha256_file(os.path.join(out2, redact.REDACTION))
-  out3 = str(tmp_path / 'other')
-  assert run_logs(src, out3, seed='s2') == 0
-  assert redaction(out3)['route_id'] != a['route_id']
-  assert redaction(out3)['seed_check'] != a['seed_check']
+def test_real_vins_removed_from_car_params(a_pub, b_pub, drive_a, drive_b):
+  for out, src in ((a_pub, drive_a), (b_pub, drive_b)):
+    vin = car_vin(src)
+    assert len(vin) == 17 and iso3779_check_digit(vin) == vin[8]   # both real VINs carry a valid check digit
+    cps = [m for _, w, m in timed(out_log(out)) if w == 'carParams']
+    assert len(cps) == 2 and all(str(m.carVin) == '' and len(m.carFw) == 0 for m in cps)
+    assert record(out)['per_service']['carParams'] == {'kept': 0, 'dropped': 0, 'modified': 2}
 
 
-def test_verify_lineage(src, out_s1, tmp_path, capsys):
-  assert redact.main(['verify-lineage', src, out_s1, '--seed', 's1']) == 0
-  assert 'LINEAGE CONFIRMED' in capsys.readouterr().out
-  bad = str(tmp_path / 'bad')
-  shutil.copytree(out_s1, bad)
-  rl = [p for p in log_files(bad) if p.endswith('rlog.zst')][1]
-  fx.flip_byte(rl, os.path.getsize(rl) // 2)
-  assert redact.main(['verify-lineage', src, bad, '--seed', 's1']) == 4
+def test_public_drops_raw_can(c2k, c2k_pub):
+  assert svc_counts(segments.resolve_inputs([c2k]).segments[0].files['rlog'])['can'] == 10314
+  assert 'can' not in svc_counts(out_log(c2k_pub))
+  assert 'can' in redact.Policy('public').drop_services() and 'can' not in redact.Policy('internal').drop_services()
+  ids = record(c2k_pub)['identifiers']
+  assert ids['vin_broadcast_on_can'] is True and ids['can_vin_frames_removed'] == 0
+
+
+def test_internal_removes_only_the_vin_frames(c2k, c2k_int):
+  orig = [(int(c.src), int(c.address), bytes(c.dat)) for _, w, m in timed(segments.resolve_inputs([c2k]).segments[0].files['rlog'])
+          if w == 'can' for c in m]
+  red = [(int(c.src), int(c.address), bytes(c.dat)) for _, w, m in timed(out_log(c2k_int)) if w == 'can' for c in m]
+  vin_frames = [f for f in orig if f[0] == 0 and f[1] in C2K19_VIN_ADDRS]
+  assert len(vin_frames) == 120   # 40 broadcasts of the 3 parts in 60 s
+  assert red == [f for f in orig if f not in vin_frames]   # everything else unchanged and in order
+  assert record(c2k_int)['identifiers']['can_vin_frames_removed'] == 120
+  assert svc_counts(out_log(c2k_int))['can'] == 10314
+
+
+def test_internal_rewrites_swaglog_without_dongle_or_route(c2k, c2k_int):
+  new_id = record(c2k_int)['route_id']
+  orig = [str(m) for _, w, m in timed(segments.resolve_inputs([c2k]).segments[0].files['rlog']) if w == 'logMessage']
+  lines = [str(m) for _, w, m in timed(out_log(c2k_int)) if w == 'logMessage']
+  assert len(lines) == len(orig) == 6857   # every line kept, every line rewritten (all carry ctx.dongle_id)
+  assert record(c2k_int)['identifiers']['log_lines_scrubbed'] == 6857
+  pseud = redact.dongle_pseudonym(SEED.encode(), C2K19_DONGLE)
+  parsed = [json.loads(s) for s in lines]
+  assert all(j['ctx']['dongle_id'] == pseud for j in parsed)
+  rot = [j['msg'] for j in parsed if isinstance(j['msg'], str) and j['msg'].startswith('rotated to')]
+  assert rot == [f'rotated to /data/media/0/realdata/{new_id}--40']
+  # apart from the identifiers the lines are unchanged
+  def norm(s, dongle, route):
+    return s.replace(dongle, 'D').replace(route, 'R')
+  assert [norm(a, C2K19_DONGLE, C2K19_ROUTE_NAME) for a in orig] == [norm(b, pseud, new_id) for b in lines]
+
+
+def test_internal_drops_radio_entries_of_android_log(c2k, c2k_int):
+  orig = [m for _, w, m in timed(segments.resolve_inputs([c2k]).segments[0].files['rlog']) if w == 'operatingSystemLog']
+  red = [m for _, w, m in timed(out_log(c2k_int)) if w == 'operatingSystemLog']
+  radio = [m for m in orig if redact.os_log_radio(m)]
+  assert {str(m.tag) for m in radio} >= {'RILJ', 'GsmSST', 'QtiGsmSST', 'TelephonyRegistry', 'DefaultPhoneNotifier', 'WifiConfigStore'}
+  assert any(b'21142534' in str(m.message).encode() for m in radio)   # the serving cell id is among them
+  assert len(red) == len(orig) - len(radio) == len(orig) - record(c2k_int)['identifiers']['os_log_radio_entries_dropped']
+  assert sum(str(m.tag) == 'frame' for m in red) == 600   # unrelated entries are kept
+
+
+@pytest.mark.parametrize('which', ['c2k_pub', 'c2k_int'])
+def test_2018_driver_and_raw_gnss_services_dropped(which, request):
+  out = request.getfixturevalue(which)
+  got = svc_counts(out_log(out))
+  for s in ('driverStateDEPRECATED', 'gpsNMEADEPRECATED', 'qcomGnss', 'ubloxGnss', 'ubloxRaw'):
+    assert s not in got
+  per = record(out)['per_service']
+  assert per['driverStateDEPRECATED']['dropped'] == 626 and per['gpsNMEADEPRECATED']['dropped'] == 270
+  if which == 'c2k_pub':
+    for s in ('logMessage', 'operatingSystemLog', 'procLog'):
+      assert s not in got
+
+
+@pytest.mark.parametrize('which', ['c2k_pub', 'c2k_int', 'a_pub', 'b_pub'])
+def test_record_counts_match_output(which, request):
+  out = request.getfixturevalue(which)
+  got = svc_counts(out_log(out))
+  per = record(out)['per_service']
+  assert {k: v['kept'] + v['modified'] for k, v in per.items() if v['kept'] + v['modified']} == got
+
+
+# ---------------------------------------------------------------- GPS removal on real tracks
+
+@pytest.mark.parametrize('which,survey', [('c2k_pub', 'c2k_survey'), ('a_pub', 'a_survey')])
+def test_no_gps_near_start_or_end(which, survey, request):
+  out, sv = request.getfixturevalue(which), request.getfixturevalue(survey)
+  st, en = sv.fixes[0], sv.fixes[-1]
+  kept = positions(out_log(out))
+  assert kept
+  for _, lat, lon in kept:
+    assert geo.haversine_m(lat, lon, st.lat, st.lon) > TRIM_M and geo.haversine_m(lat, lon, en.lat, en.lon) > TRIM_M
+  rec = record(out)
+  assert rec['gps_removed']['zone_kinds'] == ['end', 'start'] and rec['gps_removed']['last_gps_position_found'] is False
+  ts = [t for t, _, _ in kept]
+  for a, b in rec['gps_removed']['windows_mono']:
+    assert not [t for t in ts if a <= t <= b]
+
+
+def test_drive_a_keeps_the_middle(a_pub, a_survey):
+  """Drive A: 598 fixes, 1.85 km at 10 Hz. Trimming 500 m at each end leaves about 0.85 km in the middle."""
+  kept = positions(out_log(a_pub))
+  assert len(a_survey.fixes) == 598 and len(kept) == 269
+  mid = geo.cumulative_distance_m([p[1] for p in kept], [p[2] for p in kept])[-1]
+  total = geo.cumulative_distance_m([f.lat for f in a_survey.fixes], [f.lon for f in a_survey.fixes])[-1]
+  assert total - 2 * TRIM_M - 5 < mid < total - 2 * TRIM_M + 5   # within one 10 Hz step of the cut
+
+
+def test_drive_b_short_flagged_track_removes_everything(b_pub):
+  """Drive B: the receiver flags only 157 of 600 fixes, spanning 113 m, so the whole track is within 2 x 500 m."""
+  rec = record(b_pub)
+  assert positions(out_log(b_pub)) == []
+  assert rec['gps_removed']['n_points'] == 600 and len(rec['gps_removed']['windows_mono']) == 1
+
+
+def test_exclusion_zone_on_real_track(drive_a, a_survey, tmp_path, capsys):
+  mid = a_survey.fixes[len(a_survey.fixes) // 2]
+  out = tmp_path / 'out'
+  assert redact_route(drive_a, out, '--trim-m', '0', '--exclude', f'{mid.lat},{mid.lon},150') == 0
+  assert '--trim-m 0 at the public level' in capsys.readouterr().err
+  kept = positions(out_log(out))
+  assert min(geo.haversine_m(lat, lon, mid.lat, mid.lon) for _, lat, lon in kept) > 150
+  inside = [f for f in a_survey.fixes if geo.haversine_m(f.lat, f.lon, mid.lat, mid.lon) <= 150]
+  rec = record(out)
+  assert rec['gps_removed']['zone_kinds'] == ['user'] and rec['policy']['exclude_radii_m'] == [150.0]
+  # one pass through the zone: one window; only the fixes in it (plus the interpolated edges) are removed
+  assert len(rec['gps_removed']['windows_mono']) == 1
+  assert len(inside) <= rec['gps_removed']['n_points'] <= len(inside) + 2 and len(kept) == 598 - rec['gps_removed']['n_points']
+  assert f'{mid.lat:.4f}' not in json.dumps(rec)
+
+
+def test_zone_passed_between_two_real_fixes(a_survey):
+  """A zone centred between two consecutive real fixes, smaller than their spacing, contains no fix but is crossed."""
+  fx = a_survey.fixes
+  i = max(range(len(fx) - 1), key=lambda k: geo.haversine_m(fx[k].lat, fx[k].lon, fx[k + 1].lat, fx[k + 1].lon))
+  a, b = fx[i], fx[i + 1]
+  gap = geo.haversine_m(a.lat, a.lon, b.lat, b.lon)
+  assert gap > 2.0   # ~30 m/s at 10 Hz
+  lat, lon = (a.lat + b.lat) / 2, (a.lon + b.lon) / 2
+  z = redact.Zone('user', lat, lon, gap / 4)
+  assert not [f for f in fx if geo.haversine_m(f.lat, f.lon, lat, lon) <= z.radius_m]
+  ws = redact.remove_windows(fx, [z], 0.0, fx[0].mono_s, fx[-1].mono_s)
+  assert len(ws) == 1 and a.mono_s < ws[0][0] < ws[0][1] < b.mono_s
+  # the crossing lasts about half the gap's time (the chord through the centre is half the spacing)
+  assert ws[0][1] - ws[0][0] == pytest.approx((b.mono_s - a.mono_s) / 2, rel=0.05)
+
+
+def test_grid_snapping_on_real_track(drive_a, a_survey, tmp_path):
+  out = tmp_path / 'out'
+  assert redact_route(drive_a, out, '--grid-m', '50') == 0
+  kept = positions(out_log(out))
+  cells = {(lat, lon) for _, lat, lon in kept}
+  assert 10 < len(cells) < 40   # ~0.85 km of road on a 50 m grid
+  for lat, lon in cells:
+    assert redact.snap(lat, lon, 50) == pytest.approx((lat, lon), abs=1e-9)
+  st, en = a_survey.fixes[0], a_survey.fixes[-1]
+  assert all(geo.haversine_m(lat, lon, st.lat, st.lon) > TRIM_M and geo.haversine_m(lat, lon, en.lat, en.lon) > TRIM_M
+             for lat, lon in cells)
+  # every published cell is within half a cell diagonal of a real fix
+  for lat, lon in cells:
+    assert min(geo.haversine_m(lat, lon, f.lat, f.lon) for f in a_survey.fixes) <= 50 * 2 ** 0.5 / 2 + 0.5
+
+
+def test_snap_on_real_positions(a_survey):
+  for f in a_survey.fixes[::25]:
+    for g in (10.0, 100.0):
+      s = redact.snap(f.lat, f.lon, g)
+      assert redact.snap(*s, g) == pytest.approx(s, abs=1e-9)
+      assert geo.haversine_m(f.lat, f.lon, *s) <= g * 2 ** 0.5 / 2 + 0.01
+
+
+def test_last_gps_warning_without_init_data(c2k_pub, a_pub):
+  for out in (c2k_pub, a_pub):
+    w = record(out)['warnings']
+    assert any('no initData' in x for x in w)
+
+
+# ---------------------------------------------------------------- video
+
+def test_keep_video_copies_real_fcamera_and_lists_frames_in_removed_windows(c2k, c2k_pub):
+  src_seg = segments.resolve_inputs([c2k]).segments[0]
+  (vid,) = glob.glob(os.path.join(c2k_pub, '*', 'fcamera.hevc'))
+  assert ev.sha256_file(vid) == ev.sha256_file(src_seg.files['fcamera'])
+  rec = record(c2k_pub)
+  assert rec['video']['written'] is True
+  ranges = rec['video_frames_in_trim_zones']['fcamera']
+  listed = {i for _, a, b in ranges for i in range(a, b + 1)}
+  # frame times from the real encoder index; the unlisted frames are exactly those outside every removed window
+  drive = load_drive(segments.resolve_inputs([c2k]), 'rlog', services={'encode'})
+  table = frames.build_frame_table(drive.encode.get(frames.CAMERA_ENCODE_SERVICE['fcamera'], []), 'fcamera')
+  assert len(table) == 1200
+  ws = rec['gps_removed']['windows_mono']
+  for f in table:
+    t = f.ts_sof / 1e9
+    assert (f.frame_idx in listed) == any(a - 1e-3 <= t <= b + 1e-3 for a, b in ws), f.frame_idx
+  unlisted = sorted(set(range(1200)) - listed)
+  assert 5 < len(unlisted) < 30   # 0.6 s of kept GPS in the middle of the segment, at 20 fps
+  kept_t = [t for t, _, _ in positions(out_log(c2k_pub))]
+  assert min(kept_t) - 0.15 < table[unlisted[0]].ts_sof / 1e9 and table[unlisted[-1]].ts_sof / 1e9 < max(kept_t) + 0.15
+
+
+def test_no_video_by_default(c2k_int):
+  assert not [p for p in files(c2k_int) if p.endswith(('.hevc', '.ts'))]
+  assert record(c2k_int)['video']['written'] is False
+  assert record(c2k_int)['video_frames_in_trim_zones']['fcamera']   # still listed for when video is published
+
+
+# ---------------------------------------------------------------- output layout, sealing, determinism, lineage
+
+def test_output_is_a_sealed_route_evidence_verifies(c2k_pub, a_pub):
+  for out in (c2k_pub, a_pub):
+    fails, _, man = evidence_tool.verify_dir(out)
+    assert fails == [] and man['derived_from']['kind'] == 'redaction'
+    (route,) = segments.discover(out)
+    assert route.route_id == record(out)['route_id']
+    assert re.fullmatch(segments.ROUTE_PART, route.route_id)
+    ents = ev.Ledger(os.path.join(out, redact.CUSTODY)).entries()
+    assert ents[0]['action'] == 'seal' and ents[0]['extra']['derived_by'] == 'redaction'
+  with open(os.path.join(c2k_pub, redact.REPORT), encoding='utf-8') as f:
+    checks = {c['check_id']: c['status'] for c in json.load(f)['checks']}
+  # the redacted 2018 copy is still one consistent recording: encoder index and video agree
+  assert checks['ENCODE_CONTINUITY'] == 'PASS' and checks['VIDEO_FRAME_COUNT'] == 'PASS' and checks['MONO_ORDER'] == 'PASS'
+
+
+def test_tampered_redacted_copy_fails_verification(a_pub, tmp_path):
+  cp = tmp_path / 'cp'
+  shutil.copytree(a_pub, cp)
+  realdata.flip_byte(out_log(cp), 1000)
+  fails, _, _ = evidence_tool.verify_dir(str(cp))
+  assert any(f.startswith('MODIFIED') for f in fails)
+
+
+def test_deterministic_and_seeded(drive_a, a_pub, tmp_path):
+  again = tmp_path / 'again'
+  assert redact_route(drive_a, again) == 0
+  assert ev.canonical_json(record(again)) == ev.canonical_json(record(a_pub))
+  assert ev.sha256_file(out_log(again)) == ev.sha256_file(out_log(a_pub))
+  other = tmp_path / 'other'
+  assert redact_route(drive_a, other, seed='another-long-seed-0002') == 0
+  r1, r2 = record(a_pub), record(other)
+  assert r1['route_id'] != r2['route_id'] and r1['seed_check'] != r2['seed_check']
+  assert r1['original']['file_commitments'] != r2['original']['file_commitments']
+
+
+def test_pseudonymous_ids_match_device_layout():
+  for rid in (C2K19_ROUTE_NAME, realdata.ci_segment_dir('A').rsplit('--', 1)[0]):
+    new = redact.pseudonymous_route_id(SEED.encode(), rid)
+    assert re.fullmatch(segments.DEVICE_SEG_DIR, f'{new}--0') and C2K19_ROUTE_NAME not in new
+  assert redact.dongle_pseudonym(SEED.encode(), C2K19_DONGLE) != C2K19_DONGLE
+
+
+def test_verify_lineage_confirms_with_video(c2k, c2k_pub, capsys):
+  assert run('verify-lineage', c2k, c2k_pub, '--seed', SEED) == 0
   out = capsys.readouterr().out
-  assert 'DIFFERS' in out and os.path.relpath(rl, bad) in out
-  assert redact.main(['verify-lineage', src, out_s1, '--seed', 'wrong']) == 64
-
-
-def test_verify_lineage_needs_same_zones(src, tmp_path):
-  out = str(tmp_path / 'z')
-  mid = SPEC.position(SPEC.mono0_s + 45)
-  zone = f'{mid[0]},{mid[1]},50'
-  assert run_logs(src, out, '--exclude', zone) == 0
-  assert redact.main(['verify-lineage', src, out, '--seed', 's1']) == 64
-  assert redact.main(['verify-lineage', src, out, '--seed', 's1', '--exclude', zone]) == 0
-  # coordinates of the zone are never stored, only radius and an HMAC commitment
-  txt = open(os.path.join(out, redact.REDACTION)).read()
-  assert f'{mid[0]:.4f}' not in txt
-  assert all(geo.haversine_m(f.lat, f.lon, *mid) > 50 for f in output_fixes(out))
-
-
-def test_verify_lineage_detects_changed_original(src, out_s1, tmp_path):
-  orig = str(tmp_path / 'orig')
-  shutil.copytree(src, orig)
-  q = os.path.join(orig, f'{SPEC.route_id}--1', 'qlog.zst')
-  fx.flip_byte(q, 40)
-  assert redact.main(['verify-lineage', orig, out_s1, '--seed', 's1']) == 4
-
-
-def test_sealed_source_ledger(tmp_path):
-  from openpilot.tools.osint import evidence as evidence_tool
-  s = build_src(str(tmp_path / 'src'), video=False)
-  assert evidence_tool.main(['seal', s, '--case', 'c1', '--operator', 'analyst']) in (0, 1)
-  out = str(tmp_path / 'out')
-  assert run_logs(s, out, '--operator', 'analyst') == 0
-  led = ev.Ledger(os.path.join(s, 'CUSTODY.jsonl'))
-  ok, _, _ = led.verify()
-  assert ok
-  ents = led.entries()
-  assert ents[-1]['action'] == 'redacted export' and ents[-1]['tool'] == 'redact'
-  assert ents[-1]['extra']['redaction_sha256'] == hashlib.sha256(ev.canonical_json(redaction(out))).hexdigest()
-  assert redaction(out)['original']['manifest_sha256'] == ev.sha256_file(os.path.join(s, 'MANIFEST.json'))
-  o0 = ev.Ledger(os.path.join(out, 'CUSTODY.jsonl')).entries()[0]
-  assert o0['extra']['original_manifest_sha256'] == ev.sha256_file(os.path.join(s, 'MANIFEST.json'))
-  assert evidence_tool.main(['verify', s]) == 0   # the original stays verifiable
-
-
-def test_leak_scan_deletes_output(src, tmp_path, monkeypatch, capsys):
-  orig_edit = redact.edit_init
-
-  def leaky(i, ctx):
-    dongle = str(i.dongleId)
-    orig_edit(i, ctx)
-    i.dongleId = dongle
-
-  monkeypatch.setattr(redact, 'edit_init', leaky)
-  # layer 1 (per-event residual check) drops the event; the output is still clean
-  out1 = str(tmp_path / 'layer1')
-  assert run_logs(src, out1) == 0
-  assert redaction(out1)['dropped_residual_identifier']['initData'] > 0
-  assert service_counts(out1)['initData'] == 0
-  # disable layer 1: the final leak scan must catch it, delete OUT and exit 2
-  monkeypatch.setattr(redact, 'residual_identifier', lambda data, needles: False)
-  out2 = str(tmp_path / 'layer2')
-  assert run_logs(src, out2) == 2
-  assert not os.path.exists(out2)
-  err = capsys.readouterr().err
-  assert 'dongle_id' in err and '0123456789abcdef' not in err
-
-
-def test_internal_level(src, tmp_path):
-  out = str(tmp_path / 'internal')
-  assert run_logs(src, out, '--level', 'internal') == 0
-  p = [x for x in log_files(out) if x.endswith('rlog.zst')][0]
-  init = next(e.initData for e in read_log(p).events if e.which() == 'initData')
-  params = {str(e.key): bytes(e.value) for e in init.params.entries}
-  assert params['IsMetric'] == b'1' and 'RecordFront' in params
-  assert not set(params) & set(redact.privacy.SENSITIVE_PARAMS)
-  d = str(init.dongleId)
-  assert re.fullmatch(r'[0-9a-f]{16}', d) and d != SPEC.dongle_id
-  assert d == redact.dongle_pseudonym(b's1', SPEC.dongle_id)
-  assert str(init.gitRemote) == 'https://github.com/commaai/openpilot.git'
-  for f in all_files(out):
-    data = decompressed(f).lower()
-    for s in SECRETS:
-      assert s.lower().encode() not in data
-  assert redaction(out)['level'] == 'internal'
-
-
-def test_grid_snapping(src, tmp_path):
-  out = str(tmp_path / 'grid')
-  assert run_logs(src, out, '--grid-m', '50') == 0
-  fixes = output_fixes(out)
-  assert fixes
-  for f in fixes:
-    lat, lon = redact.snap(f.lat, f.lon, 50.0)
-    assert geo.haversine_m(lat, lon, f.lat, f.lon) < 0.01
-  assert len({(round(f.lat, 7), round(f.lon, 7)) for f in fixes}) < len(fixes) / 10
-  assert redaction(out)['per_service']['gpsLocationExternal']['modified'] == len(fixes)
-
-
-def test_truncated_input_is_recorded(tmp_path):
-  s = build_src(str(tmp_path / 'src'), video=False)
-  rl = os.path.join(s, f'{SPEC.route_id}--1', 'rlog.zst')
-  fx.truncate_file(rl, 0.5)
-  out = str(tmp_path / 'out')
-  assert run_logs(s, out) == 0
-  tr = redaction(out)['truncated_inputs']
-  assert [(t['seg'], t['role']) for t in tr] == [(1, 'rlog')]
-  assert tr[0]['events_parsed'] > 0
-  n_out = sum(1 for _ in read_log([p for p in log_files(out) if f'--1{os.sep}rlog' in p][0]).events)
-  assert 0 < n_out <= tr[0]['events_parsed']
-
-
-def test_no_last_gps_and_no_trim(tmp_path, capsys):
-  spec = fx.DriveSpec(sensitive=False, n_segments=2, seg_len_s=30.0, route_id='0000002b--abcdef1234')
-  s = str(tmp_path / 'src')
-  fx.write_route(s, spec)
-  out = str(tmp_path / 'out')
-  assert redact.main(['logs', s, out, '--seed', 'x', '--trim-m', '0']) == 0
-  red = redaction(out)
-  assert red['gps_removed']['n_points'] == 0 and red['gps_removed']['last_gps_position_found'] is False
-  assert any('LastGPSPosition' in w for w in red['warnings'])
-  assert 'LastGPSPosition' in capsys.readouterr().err
-
-
-def test_usage_errors(src, out_s1, tmp_path):
-  assert redact.main(['logs', src, str(tmp_path / 'o')]) == 64                    # --seed is required
-  assert redact.main(['logs', src, out_s1, '--seed', 's']) == 64                  # OUT not empty
-  assert redact.main(['logs', src, os.path.join(src, 'inside'), '--seed', 's']) == 64
-  assert redact.main(['logs', str(tmp_path / 'nope'), str(tmp_path / 'o2'), '--seed', 's']) == 64
-  assert redact.main(['logs', src, str(tmp_path / 'o3'), '--seed', 's', '--exclude', '91,0,10']) == 64
-  assert redact.main(['logs', src, str(tmp_path / 'o4'), '--seed', 's', '--grid-m', '0.5']) == 64
-  bad = tmp_path / 'x.kml'
-  bad.write_text('<kml/>')
-  assert redact.main(['geo', str(bad), '--out-dir', str(tmp_path / 'g')]) == 64
-  assert redact.main(['verify-lineage', src, str(tmp_path), '--seed', 's1']) == 64
-
-
-# ---------------------------------------------------------------- unit helpers
-
-def test_pseudonymous_route_id():
-  a = redact.pseudonymous_route_id(b's1', SPEC.route_id)
-  assert re.fullmatch(segments.ROUTE_PART, a)
-  assert a == redact.pseudonymous_route_id(b's1', SPEC.route_id)
-  assert a != redact.pseudonymous_route_id(b's2', SPEC.route_id)
-  assert re.match(segments.DEVICE_SEG_DIR, f'{a}--0')
-
-
-def test_remove_windows_catches_pass_between_samples():
-  # two fixes 200 m apart on either side of a zone of 30 m: the straight line passes through it
-  lat0, lon0 = 34.0, -118.0
-  a = geo.from_enu(lat0, lon0, -100.0, 0.0)
-  b = geo.from_enu(lat0, lon0, 100.0, 0.0)
-
-  def mk(t, ll):
-    return gnss.GpsFix(t, ll[0], ll[1], 0, 10, 90, None, 1.0, None, None, 'ublox', True, 'gpsLocationExternal', 10)
-
-  fixes = [mk(10.0, a), mk(30.0, b)]
-  w = redact.remove_windows(fixes, [redact.Zone('user', lat0, lon0, 30.0)], 0.0, 0.0, 100.0)
-  assert len(w) == 1 and 16.9 < w[0][0] < 17.1 and 22.9 < w[0][1] < 23.1
-  # a trim longer than half the route removes everything
-  assert redact.remove_windows(fixes, [], 150.0, 0.0, 100.0) == [[0.0, 100.0]]
-  # no fixes at all: everything is removed
-  assert redact.remove_windows([], [], 0.0, 5.0, 50.0) == [[5.0, 50.0]]
-  # first fix inside a zone extends the window to the start of the route
-  w = redact.remove_windows(fixes, [redact.Zone('start', *a, 10.0)], 0.0, 0.0, 100.0)
-  assert w[0][0] == 0.0
-
-
-def test_merge_and_in_windows():
-  w = redact.merge_windows([(5, 6), (1, 2), (1.5, 3), (6, 7)])
-  assert w == [[1, 3], [5, 7]]
-  starts = [x[0] for x in w]
-  assert redact.in_windows(2.5, w, starts) and not redact.in_windows(4, w, starts) and redact.in_windows(7, w, starts)
-
-
-def test_snap_is_idempotent_and_bounded():
-  for lat, lon in ((34.01234, -118.98765), (-33.9, 151.2), (0.05, 0.05)):
-    s = redact.snap(lat, lon, 100.0)
-    assert geo.haversine_m(lat, lon, *s) <= 100.0 * 0.7072 + 0.5
-    assert geo.haversine_m(*s, *redact.snap(*s, 100.0)) < 0.01
-
-
-def test_scan_bytes_classes_and_coordinates():
-  n = redact.Needles()
-  n.add_text('vin', '1HGCM82633A004352')
-  n.add_text('short', 'abc')   # under 6 chars: ignored
-  n.add_coord('home_coordinates', 34.123456, -118.654321, 100)
-  assert redact.scan_bytes(b'xx1hgcm82633a004352yy', n) == ['vin']
-  assert redact.scan_bytes(b'abc', n) == []
-  assert redact.scan_bytes(b'[-118.654301, 34.123460]', n) == ['home_coordinates']
-  assert redact.scan_bytes(b'..' + struct.pack('<dd', 34.123456, -118.654321) + b'..', n) == ['home_coordinates']
-  assert redact.scan_bytes(b'34.1235 ' + b' ' * 200 + b'-118.6543', n) == []
-
-
-def test_build_needles_include_command_serials(tmp_path):
-  init = load_drive(segments.resolve_inputs([fx.write_route(str(tmp_path), fx.DriveSpec(n_segments=1))]), services={'gps'}).init
-  n = redact.build_needles(init, SPEC.vin, SPEC.route_id)
-  classes = {c for c, _ in n.text}
-  assert {'dongle_id', 'hardware_serial', 'github_username', 'vin', 'route_id', 'command_serial'} <= classes
-  assert b'sn98765432' in [b for _, b in n.text]
-
-
-# ---------------------------------------------------------------- geo
-
-def _all_coords(x):
-  if isinstance(x, list) and len(x) >= 2 and all(isinstance(v, (int, float)) for v in x[:2]):
-    yield x
-  elif isinstance(x, list):
-    for y in x:
-      yield from _all_coords(y)
-
-
-def test_geo_geojson_from_geolocate_track(src, tmp_path):
-  from openpilot.tools.osint import geolocate
-  prefix = str(tmp_path / 'track')
-  assert geolocate.main(['track', src, '-o', prefix, '--points', '--format', 'geojson,gpx']) == 0
-  with open(f'{prefix}.geojson') as f:
-    fc = json.load(f)
-  for ft in fc['features']:
-    ft['properties'].update({'route': SPEC.route_id, 'dongle_id': SPEC.dongle_id, 'note': f'car {SPEC.vin}', 'keep': 'yes'})
-  fc['metadata']['vin'] = SPEC.vin
-  gj = str(tmp_path / 'in.geojson')
-  with open(gj, 'w') as f:
-    json.dump(fc, f)
-  mid = SPEC.position(SPEC.mono0_s + 45)
-  od = str(tmp_path / 'geo')
-  rc = redact.main(['geo', gj, f'{prefix}.gpx', '--out-dir', od, '--exclude', f'{mid[0]},{mid[1]},100',
-                    '--identifiers-from', src])
-  assert rc == 0
-  with open(os.path.join(od, 'in.geojson')) as f:
-    out = json.load(f)
-  coords = [c for ft in out['features'] for c in _all_coords(ft['geometry']['coordinates'])]
-  assert len(coords) > 100
-  assert all(geo.haversine_m(c[1], c[0], *mid) > 100 for c in coords)
-  for ft in out['features']:
-    p = ft['properties']
-    assert 'route' not in p and 'dongle_id' not in p and 'note' not in p and p['keep'] == 'yes'
-  assert 'vin' not in out['metadata']
-  # the line across the zone is split, never drawn through it
-  assert any(ft['geometry']['type'] == 'MultiLineString' for ft in out['features'])
-  # GPX: no trkpt or wpt within the zone, segments split
-  root = ET.parse(os.path.join(od, 'track.gpx')).getroot()
-  pts = [e for e in root.iter() if e.tag.endswith(('trkpt', 'wpt'))]
-  assert pts and all(geo.haversine_m(float(e.get('lat')), float(e.get('lon')), *mid) > 100 for e in pts)
-  assert len([e for e in root.iter() if e.tag.endswith('trkseg')]) >= 2
-  rec = json.load(open(os.path.join(od, redact.GEO_REDACTION)))
-  assert rec['schema'] == redact.GEO_SCHEMA and rec['policy']['exclude_radii_m'] == [100.0]
-  c = {f['input']: f['counts'] for f in rec['files']}
-  assert c['in.geojson']['exclude_zone'] > 0 and c['in.geojson']['properties_stripped'] >= 3
-  for p in all_files(od):
-    data = open(p, 'rb').read().lower()
-    for s in (SPEC.dongle_id, SPEC.vin.lower(), SPEC.route_id):
-      assert s.lower().encode() not in data
-
-
-def test_geo_trim_and_grid(tmp_path):
-  spec = fx.DriveSpec(n_segments=1, seg_len_s=60.0)
-  coords = [spec.position(spec.mono0_s + t) for t in range(60)]
-  from openpilot.tools.osint.common import export
-  fc = export.feature_collection([export.line_feature(coords[:30], {'a': 1}), export.line_feature(coords[30:], {'a': 2}),
-                                  export.point_feature(*coords[0], {'name': 'start'}),
-                                  export.polygon_feature([coords[1], coords[5], coords[3]], {'name': 'near start'}),
-                                  export.polygon_feature([coords[25], coords[28], coords[27]], {'name': 'middle'})], {})
-  gj = tmp_path / 't.geojson'
-  gj.write_text(json.dumps(fc))
-  od = str(tmp_path / 'o')
-  assert redact.main(['geo', str(gj), '--out-dir', od, '--trim-m', '100', '--grid-m', '20']) == 0
-  out = json.load(open(os.path.join(od, 't.geojson')))
-  names = [f['properties'].get('name') for f in out['features']]
-  assert 'start' not in names and 'near start' not in names and 'middle' in names
-  pts = [c for ft in out['features'] for c in _all_coords(ft['geometry']['coordinates'])]
-  for c in pts:
-    assert geo.haversine_m(c[1], c[0], *coords[0]) >= 100 and geo.haversine_m(c[1], c[0], *coords[-1]) >= 100
-    s = redact.snap(c[1], c[0], 20.0)
-    assert geo.haversine_m(c[1], c[0], *s) < 0.05
-
-
-def test_geo_csv(tmp_path):
-  spec = fx.DriveSpec(n_segments=1, seg_len_s=60.0)
-  rows = []
-  for t in range(0, 60, 2):
-    lat, lon = spec.position(spec.mono0_s + t)
-    rows.append([t, f'{lat:.7f}', f'{lon:.7f}', 'SERIAL123456' if t == 30 else 'ok', '1HGCM82633A004352'])
-  p = tmp_path / 'b.csv'
-  with open(p, 'w', newline='') as f:
-    w = csv.writer(f)
-    w.writerow(['id', 'lat', 'lon', 'note', 'vin'])
-    w.writerows(rows)
-  mid = spec.position(spec.mono0_s + 30)
-  od = str(tmp_path / 'o')
-  assert redact.main(['geo', str(p), '--out-dir', od, '--exclude', f'{mid[0]},{mid[1]},60']) == 0
-  with open(os.path.join(od, 'b.csv')) as f:
-    out = list(csv.reader(f))
-  assert out[0] == ['id', 'lat', 'lon', 'note']
-  assert all(geo.haversine_m(float(r[1]), float(r[2]), *mid) > 60 for r in out[1:])
-  assert 0 < len(out) - 1 < len(rows)
-  # SERIAL123456 is not known without --identifiers-from, but its row is inside the zone and is dropped
-  assert b'SERIAL123456' not in open(os.path.join(od, 'b.csv'), 'rb').read()
-
-
-def test_geo_leak_scan_deletes_outputs(src, tmp_path, monkeypatch):
-  monkeypatch.setattr(redact.GeoRules, 'tainted', lambda self, v: False)
-  fc = {'type': 'FeatureCollection', 'features': [{'type': 'Feature', 'geometry': None, 'properties': {'x': SPEC.dongle_id}}]}
-  p = tmp_path / 'l.geojson'
-  p.write_text(json.dumps(fc))
-  od = tmp_path / 'o'
-  assert redact.main(['geo', str(p), '--out-dir', str(od), '--identifiers-from', src]) == 2
-  assert not os.listdir(od)
-
-
-# ---------------------------------------------------------------- regressions (adversarial review)
-
-def _set_init(segs, seg: int | None = None, params: dict | None = None, git_remote: str | None = None) -> None:
-  """Edit the initData event(s) of the given segment (all segments when seg is None) in place."""
-  for n, evs in enumerate(segs):
-    if seg is not None and n != seg:
-      continue
-    for e in evs:
-      if e.which() != 'initData':
-        continue
-      i = e.initData
-      if params:
-        cur = {str(x.key): bytes(x.value) for x in i.params.entries}
-        cur.update(params)
-        pe = i.params.init('entries', len(cur))
-        for k, (key, val) in enumerate(sorted(cur.items())):
-          pe[k].key = key
-          pe[k].value = val
-      if git_remote is not None:
-        i.gitRemote = git_remote
-
-
-def _insert(evs, e) -> None:
-  i = next(j for j, x in enumerate(evs) if x.logMonoTime > e.logMonoTime and x.which() != 'initData')
-  evs.insert(i, e)
-
-
-def test_truncated_rlog_does_not_hide_qlog_endpoint(tmp_path):
-  # the last rlog is cut at 30 %; its complete qlog still holds GPS up to the real end of the drive
-  spec = fx.DriveSpec(sensitive=True, n_segments=3, seg_len_s=30.0, speed_mps=10.0)
-  s = fx.write_route(str(tmp_path / 'src'), spec, kinds=('rlog', 'qlog'))
-  fx.truncate_file(os.path.join(s, f'{spec.route_id}--2', 'rlog.zst'), 0.3)
-  out = str(tmp_path / 'out')
-  assert run_logs(s, out) == 0
-  end = spec.position(spec.end_mono_s)
-  fixes = output_fixes(out)
-  assert fixes and all(geo.haversine_m(f.lat, f.lon, *end) > 100.0 for f in fixes)
-
-
-def test_deprecated_driver_and_audio_services_dropped(tmp_path):
-  spec = fx.DriveSpec(sensitive=True, n_segments=1, seg_len_s=30.0)
-  segs = fx.drive_events(spec)
-  names = ('driverStateDEPRECATED', 'driverMonitoringStateDEPRECATED', 'audioFeedbackDEPRECATED', 'livestreamCabinEncodeData')
-  for k, name in enumerate(names):
-    e = log.Event.new_message()
-    e.logMonoTime = round((spec.mono0_s + 10 + k) * 1e9)
-    e.init(name)
-    _insert(segs[0], e)
-  s = fx.write_route(str(tmp_path / 'src'), spec, segs)
-  assert all(service_counts(s)[n] == 1 for n in names)
-  for level in ('public', 'internal'):
-    out = str(tmp_path / level)
-    assert run_logs(s, out, '--level', level) == 0
-    after = service_counts(out)
-    assert all(after[n] == 0 for n in names), level
-    assert all(n in redaction(out)['policy']['drop_services'] for n in names)
-
-
-def test_grid_snapping_never_publishes_inside_a_zone(src, tmp_path, orig_fixes):
-  # a 300 m grid moves points by up to ~212 m: a point 150 m from the start must not snap to within 100 m of it
-  out = str(tmp_path / 'grid300')
-  assert run_logs(src, out, '--grid-m', '300') == 0
-  protected = [(orig_fixes[0].lat, orig_fixes[0].lon), (orig_fixes[-1].lat, orig_fixes[-1].lon), (SPEC.lat0, SPEC.lon0)]
-  for f in output_fixes(out):
-    for lat, lon in protected:
-      assert geo.haversine_m(f.lat, f.lon, lat, lon) > 100.0
-
-
-def test_internal_level_strips_credentials_and_location_params(tmp_path):
-  spec = fx.DriveSpec(sensitive=True, n_segments=2, seg_len_s=30.0)
-  segs = fx.drive_events(spec)
-  _set_init(segs, params={'ApiCache_NavDestinations': b'[{"label":"home","latitude":34.05,"longitude":-118.25}]',
-                          'CarParamsCache': b'cached-car-params', 'NavPastDestinations': b'[]'},
-            git_remote='https://octo-tester:ghp_SECRETTOKEN123@github.com/octo-tester/openpilot.git')
-  # a later segment's initData carries an identifier the first segment does not have
-  _set_init(segs, seg=1, params={'GithubUsername': b'second-user-xyz'})
-  lm = log.Event.new_message()
-  lm.logMonoTime = round((spec.mono0_s + 40) * 1e9)
-  lm.logMessage = '{"msg": "uploading for second-user-xyz"}'
-  _insert(segs[1], lm)
-  s = fx.write_route(str(tmp_path / 'src'), spec, segs)
-  out = str(tmp_path / 'out')
-  assert run_logs(s, out, '--level', 'internal') == 0
-  p = [x for x in log_files(out) if x.endswith('rlog.zst')][0]
-  init = next(e.initData for e in read_log(p).events if e.which() == 'initData')
-  params = {str(e.key) for e in init.params.entries}
-  assert not params & {'ApiCache_NavDestinations', 'CarParamsCache', 'NavPastDestinations'}
-  assert 'IsMetric' in params
-  assert str(init.gitRemote) == 'github.com'   # the path names the GitHub user: only the host is kept
-  for f in all_files(out):
-    data = decompressed(f).lower()
-    assert b'ghp_secrettoken123' not in data and b'second-user-xyz' not in data
-  assert redaction(out)['dropped_residual_identifier'] == {'logMessage': 1}
-
-
-def test_road_frame_images_cleared_without_keep_video(tmp_path):
-  spec = fx.DriveSpec(sensitive=False, n_segments=1, seg_len_s=30.0)
-  segs = fx.drive_events(spec)
-  n = 0
-  for e in segs[0]:
-    if e.which() == 'narrowRoadCameraState':
-      e.narrowRoadCameraState.image = b'\xff\xd8JPEGROADFRAME'
-      n += 1
-  assert n > 0
-  s = fx.write_route(str(tmp_path / 'src'), spec, segs)
-  out = str(tmp_path / 'out')
-  assert redact.main(['logs', s, out, '--seed', 'a-long-enough-seed', '--trim-m', '50']) == 0
-  imgs = [bytes(e.narrowRoadCameraState.image) for p in log_files(out) for e in read_log(p).events
-          if e.which() == 'narrowRoadCameraState']
-  assert imgs and all(x == b'' for x in imgs)
-  assert redaction(out)['per_service']['narrowRoadCameraState']['modified'] == len(imgs)
-
-
-def test_geo_bbox_and_gpx_bounds_removed(tmp_path):
-  spec = fx.DriveSpec(n_segments=1, seg_len_s=60.0)
-  coords = [spec.position(spec.mono0_s + t) for t in range(60)]
-  lats, lons = [c[0] for c in coords], [c[1] for c in coords]
-  bbox = [min(lons), min(lats), max(lons), max(lats)]
-  fc = {'type': 'FeatureCollection', 'bbox': bbox,
-        'features': [{'type': 'Feature', 'bbox': bbox, 'properties': {},
-                      'geometry': {'type': 'LineString', 'coordinates': [[lo, la] for la, lo in coords]}}]}
-  gj = tmp_path / 'b.geojson'
-  gj.write_text(json.dumps(fc))
-  pts = ''.join(f'<trkpt lat="{la:.7f}" lon="{lo:.7f}"/>' for la, lo in coords)
-  bounds = f'<bounds minlat="{min(lats)}" minlon="{min(lons)}" maxlat="{max(lats)}" maxlon="{max(lons)}"/>'
-  gpx = f'<?xml version="1.0"?><gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1"><metadata>{bounds}</metadata>' + \
-        f'<trk><trkseg>{pts}</trkseg></trk></gpx>'
-  gp = tmp_path / 'b.gpx'
-  gp.write_text(gpx)
-  od = str(tmp_path / 'o')
-  assert redact.main(['geo', str(gj), str(gp), '--out-dir', od, '--trim-m', '100']) == 0
-  out = json.load(open(os.path.join(od, 'b.geojson')))
-  assert 'bbox' not in out and all('bbox' not in f for f in out['features'])
-  assert b'bounds' not in open(os.path.join(od, 'b.gpx'), 'rb').read()
-
-
-def test_geo_grid_snapping_never_lands_in_zone(tmp_path):
-  spec = fx.DriveSpec(n_segments=1, seg_len_s=120.0)
-  coords = [spec.position(spec.mono0_s + t) for t in range(120)]
-  fc = {'type': 'FeatureCollection', 'features': [
-    {'type': 'Feature', 'properties': {}, 'geometry': {'type': 'LineString', 'coordinates': [[lo, la] for la, lo in coords]}}]}
-  gj = tmp_path / 'g.geojson'
-  gj.write_text(json.dumps(fc))
-  mid = coords[60]
-  od = str(tmp_path / 'o')
-  assert redact.main(['geo', str(gj), '--out-dir', od, '--exclude', f'{mid[0]},{mid[1]},100', '--grid-m', '200']) == 0
-  out = json.load(open(os.path.join(od, 'g.geojson')))
-  pts = [c for ft in out['features'] for c in _all_coords(ft['geometry']['coordinates'])]
-  assert pts and all(geo.haversine_m(c[1], c[0], *mid) > 100 for c in pts)
-
-
-def test_geo_csv_with_unpaired_position_column_is_refused(tmp_path):
-  p = tmp_path / 'x.csv'
-  p.write_text('t,lat,longitude_deg\n0,34.0,-118.0\n')
-  assert redact.main(['geo', str(p), '--out-dir', str(tmp_path / 'o')]) == 64
-  assert not os.path.exists(tmp_path / 'o' / 'x.csv')
-
-
-def test_seed_must_not_be_empty(src, tmp_path, capsys):
-  assert redact.main(['logs', src, str(tmp_path / 'o'), '--seed', '']) == 64
-  assert not os.path.exists(tmp_path / 'o')
+  assert 'LINEAGE CONFIRMED' in out and out.count('MATCH ') == 2   # rlog and fcamera
+
+
+def test_verify_lineage_failures(drive_a, drive_b, a_pub, a_survey, tmp_path, capsys):
+  assert run('verify-lineage', drive_a, a_pub, '--seed', 'not-the-seed-12345') == 64
+  assert run('verify-lineage', drive_b, a_pub, '--seed', SEED) == 4   # a different real drive
+  mid = a_survey.fixes[300]   # a zone the copy was not made with (at a real position of the drive)
+  assert run('verify-lineage', drive_a, a_pub, '--seed', SEED, '--exclude', f'{mid.lat},{mid.lon},100') == 64
+  # an edited original (one byte of the real log flipped) is detected
+  orig = tmp_path / 'orig'
+  shutil.copytree(drive_a, orig)
+  realdata.flip_byte(out_log_or_src(orig), 5000)
   capsys.readouterr()
-  assert run_logs(src, str(tmp_path / 'o2'), seed='short') == 0
-  assert 'shorter than' in capsys.readouterr().err
+  assert run('verify-lineage', orig, a_pub, '--seed', SEED) == 4
+  assert 'ORIGINAL DIFFERS' in capsys.readouterr().out
+  # an edited published copy, and a file slipped into it
+  pub = tmp_path / 'pub'
+  shutil.copytree(a_pub, pub)
+  realdata.flip_byte(out_log(pub), 2000)
+  shutil.copyfile(out_log_or_src(drive_b), os.path.join(os.path.dirname(out_log(pub)), 'qlog.zst'))
+  assert run('verify-lineage', drive_a, pub, '--seed', SEED) == 4
+  out = capsys.readouterr().out
+  assert 'file changed since redaction' in out and 'EXTRA' in out and 'LINEAGE NOT CONFIRMED' in out
 
 
-def test_verify_lineage_rejects_paths_outside_redacted_dir(src, out_s1, tmp_path, capsys):
-  bad = str(tmp_path / 'esc')
-  shutil.copytree(out_s1, bad)
-  red = redaction(bad)
-  red['outputs'][0]['relpath'] = os.path.join('..', '..', 'etc', 'passwd')
-  ev.write_canonical(os.path.join(bad, redact.REDACTION), red)
-  assert redact.main(['verify-lineage', src, bad, '--seed', 's1']) == 4
+def test_verify_lineage_with_zones(drive_a, a_survey, tmp_path, capsys):
+  mid = a_survey.fixes[300]
+  z = f'{mid.lat},{mid.lon},120'
+  out = tmp_path / 'out'
+  assert redact_route(drive_a, out, '--exclude', z) == 0
+  assert run('verify-lineage', drive_a, out, '--seed', SEED, '--exclude', z) == 0
+  assert run('verify-lineage', drive_a, out, '--seed', SEED) == 64
+
+
+def test_sealed_source_ledger_gets_export_entry(drive_a, tmp_path):
+  src = tmp_path / 'src'
+  shutil.copytree(drive_a, src)
+  evidence_tool.main(['seal', str(src), '--case', 'case-1', '--operator', 'tester'])   # exit code is the integrity verdict
+  assert (src / redact.MANIFEST).is_file()
+  out = tmp_path / 'out'
+  assert redact_route(src, out, '--operator', 'tester') == 0
+  ents = ev.Ledger(str(src / redact.CUSTODY)).entries()
+  assert [e['action'] for e in ents] == ['seal', 'redacted export']
+  assert ents[1]['extra']['level'] == 'public' and ents[1]['outputs']
+  assert record(out)['original']['manifest_sha256'] == ev.sha256_file(str(src / redact.MANIFEST))
+  assert evidence_tool.verify_dir(str(src))[0] == []
+
+
+# ---------------------------------------------------------------- damaged, partial and unusual real inputs
+
+def test_truncated_rlog_is_redacted_and_recorded(drive_a, tmp_path):
+  src = tmp_path / 'src'
+  shutil.copytree(drive_a, src)
+  realdata.truncate_file(out_log_or_src(src), 0.5)
+  out = tmp_path / 'out'
+  assert redact_route(src, out) == 0
+  (t,) = record(out)['truncated_inputs']
+  assert t['role'] == 'rlog' and not t['decompress_complete'] and 0 < t['events_parsed']
+
+
+def test_truncated_rlog_does_not_hide_the_qlog_end(drive_a, a_survey, tmp_path):
+  """The rlog is cut in half; a full copy of the same real log is present as the qlog. The end zone comes from the qlog."""
+  src = tmp_path / 'src'
+  shutil.copytree(drive_a, src)
+  rl = out_log_or_src(src)
+  shutil.copyfile(rl, os.path.join(os.path.dirname(rl), 'qlog.zst'))
+  realdata.truncate_file(rl, 0.5)
+  sv = redact.survey_logs(segments.resolve_inputs([str(src)]))
+  assert sv.fixes[-1].mono_s == a_survey.fixes[-1].mono_s
+  out = tmp_path / 'out'
+  assert redact_route(src, out) == 0
+  en = a_survey.fixes[-1]
+  for p in (out_log(out, 'rlog'), out_log(out, 'qlog')):
+    assert all(geo.haversine_m(lat, lon, en.lat, en.lon) > TRIM_M for _, lat, lon in positions(p))
+
+
+def test_route_without_gps_and_with_an_emptied_segment(model_events, tmp_path, capsys):
+  """The real model replay has no GPS; segment 1 is a copy of it emptied to 0 bytes (power loss)."""
+  src = tmp_path / 'src'
+  realdata.write_events(src / '0000002a--0123456789--0' / 'rlog.zst', model_events)
+  realdata.write_events(src / '0000002a--0123456789--1' / 'rlog.zst', model_events)
+  realdata.truncate_file(src / '0000002a--0123456789--1' / 'rlog.zst', 0.0)
+  out = tmp_path / 'out'
+  assert redact_route(src, out) == 0
+  rec = record(out)
+  assert any('no usable GPS fixes' in w for w in rec['warnings'])
+  assert [t['seg'] for t in rec['truncated_inputs']] == [1]
+  # driverStateV2 (the driver's face model output) is dropped, the road model outputs are kept
+  assert rec['per_service']['driverStateV2']['kept'] == 0 and rec['per_service']['modelV2']['kept'] > 0
+
+
+def test_missing_segment_is_recorded(drive_a, drive_b, tmp_path):
+  src = tmp_path / 'src'
+  name = realdata.ci_segment_dir('A').rsplit('--', 1)[0]
+  shutil.copytree(os.path.join(drive_a, realdata.ci_segment_dir('A')), src / f'{name}--0')
+  shutil.copytree(os.path.join(drive_b, realdata.ci_segment_dir('B')), src / f'{name}--2')
+  out = tmp_path / 'out'
+  assert redact_route(src, out) == 0
+  assert record(out)['missing_segments'] == [1]
+  assert len(glob.glob(os.path.join(str(out), '*--*', 'rlog.zst'))) == 2
+
+
+def test_leak_scan_deletes_output(c2k, tmp_path, monkeypatch, capsys):
+  """If the per-event guards failed, the final scan still catches the real dongle id and nothing is left behind."""
+  monkeypatch.setattr(redact, 'scrub_log_text', lambda text, ctx: text)
+  monkeypatch.setattr(redact, 'residual_identifier', lambda data, needles: False)
+  out = tmp_path / 'out'
+  assert redact_route(c2k, out, '--level', 'internal') == 2
+  assert not out.exists()
+  err = capsys.readouterr().err
+  assert 'LEAK' in err and 'dongle_id' in err and C2K19_DONGLE not in err
+
+
+def test_residual_identifier_guard_drops_events(c2k, tmp_path, monkeypatch):
+  """Without the swaglog rewrite, the per-event guard drops every line that still names the dongle."""
+  monkeypatch.setattr(redact, 'scrub_log_text', lambda text, ctx: text)
+  out = tmp_path / 'out'
+  assert redact_route(c2k, out, '--level', 'internal') == 0
+  assert record(out)['dropped_residual_identifier'] == {'logMessage': 6857}
+
+
+# ---------------------------------------------------------------- CLI
+
+def test_usage_errors(drive_a, a_pub, tmp_path, capsys):
+  out = tmp_path / 'x'
+  assert redact_route(drive_a, out, seed='') == 64
+  assert redact_route(str(tmp_path / 'nope'), out) == 64
+  assert redact_route(drive_a, a_pub) == 64                                  # not empty
+  assert redact_route(drive_a, os.path.join(drive_a, 'inside')) == 64        # inside SRC
+  assert redact_route(drive_a, out, '--exclude', '95,0,10') == 64
+  assert redact_route(drive_a, out, '--exclude', '32,-117') == 64
+  assert redact_route(drive_a, out, '--grid-m', '0.5') == 64
+  assert redact_route(drive_a, out, '--trim-m', '-1') == 64
+  assert redact_route(drive_a, out, '--level', 'secret') == 64
+  assert run('logs', drive_a, out) == 64                                     # --seed is required
+  assert run('verify-lineage', drive_a, tmp_path, '--seed', SEED) == 64      # no REDACTION.json
+  assert run() == 64
+  assert not out.exists()
+  capsys.readouterr()
+  assert redact_route(drive_a, out, seed='short') == 0
+  assert 'shorter than 12' in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- geo: maps and tables made by geolocate.py
+
+def _geojson_line(path) -> list[tuple[float, float]]:
+  with open(path, encoding='utf-8') as f:
+    fc = json.load(f)
+  out = []
+  for ft in fc['features']:
+    g = ft['geometry'] or {}
+    if g.get('type') == 'LineString':
+      out += [(c[1], c[0]) for c in g['coordinates']]
+    elif g.get('type') == 'MultiLineString':
+      out += [(c[1], c[0]) for part in g['coordinates'] for c in part]
+  return out
+
+
+def _gpx_points(path) -> list[tuple[float, float]]:
+  return [(float(a), float(b)) for a, b in re.findall(r'<trkpt lat="([-\d.]+)" lon="([-\d.]+)"', open(path).read())]
+
+
+def _kml_track(path) -> list[tuple[float, float]]:
+  return [(float(b), float(a)) for a, b in re.findall(r'<gx:coord>([-\d.]+) ([-\d.]+) [-\d.]+</gx:coord>', open(path).read())]
+
+
+def _kml_line(path) -> list[tuple[float, float]]:
+  out = []
+  for blk in re.findall(r'<coordinates>(.*?)</coordinates>', open(path).read(), re.S):
+    out += [(float(t.split(',')[1]), float(t.split(',')[0])) for t in blk.split()]
+  return out
+
+
+def test_geo_trims_real_geolocate_outputs(a_geo, drive_a, tmp_path):
+  ins = [a_geo / f'track.{e}' for e in ('geojson', 'gpx', 'kml')]
+  orig = _gpx_points(ins[1])
+  assert len(orig) == 598
+  out = tmp_path / 'pub'
+  assert run('geo', *ins, '--out-dir', out, '--trim-m', '300', '--identifiers-from', drive_a) == 0
+  st, en = orig[0], orig[-1]
+  cum = geo.cumulative_distance_m([p[0] for p in orig], [p[1] for p in orig])
+  expect = [p for p, c in zip(orig, cum, strict=True) if 300 <= c <= cum[-1] - 300 and
+            geo.haversine_m(*p, *st) >= 300 and geo.haversine_m(*p, *en) >= 300]
+  got = {'gpx': _gpx_points(out / 'track.gpx'), 'geojson': _geojson_line(out / 'track.geojson'),
+         'kml_track': _kml_track(out / 'track.kml'), 'kml_line': _kml_line(out / 'track.kml')}
+  for k, pts in got.items():
+    assert len(pts) == pytest.approx(len(expect), abs=1), k   # boundary fix differs only by the inputs' rounding
+    for lat, lon in pts:
+      assert geo.haversine_m(lat, lon, *st) >= 299.9 and geo.haversine_m(lat, lon, *en) >= 299.9, k
+  with open(out / redact.GEO_REDACTION, encoding='utf-8') as f:
+    rec = json.load(f)
+  assert [x['kind'] for x in rec['files']] == ['geojson', 'gpx', 'kml'] and rec['policy']['identifiers_from_route'] is True
+  vin = car_vin(drive_a).lower().encode()
+  for p in files(out):
+    data = open(p, 'rb').read()
+    assert vin not in data.lower()
+    assert f'{st[0]:.4f}'.encode() not in data or f'{st[1]:.4f}'.encode() not in data
+
+
+def test_geo_exclusion_zone_and_kml_split(a_geo, a_survey, tmp_path):
+  mid = a_survey.fixes[300]
+  out = tmp_path / 'pub'
+  assert run('geo', a_geo / 'track.kml', a_geo / 'track.geojson', '--out-dir', out, '--exclude', f'{mid.lat},{mid.lon},100') == 0
+  kml = open(out / 'track.kml').read()
+  assert kml.count('<gx:Track>') == 2 and '<gx:MultiTrack>' in kml   # the track is cut in two around the zone
+  assert kml.count('<LineString>') == 2 and '<MultiGeometry>' in kml
+  for lat, lon in _kml_track(out / 'track.kml') + _kml_line(out / 'track.kml') + _geojson_line(out / 'track.geojson'):
+    assert geo.haversine_m(lat, lon, mid.lat, mid.lon) > 100
+  # <when> stays paired with <gx:coord>
+  for blk in re.findall(r'<gx:Track>(.*?)</gx:Track>', kml, re.S):
+    assert blk.count('<when>') == blk.count('<gx:coord>') > 2
+
+
+def test_geo_frame_kml_camera_inside_zone_is_removed(c2k, tmp_path):
+  d = tmp_path / 'frame'
+  assert geolocate.main(['frame', c2k, '--frame', '40:600', '-o', str(d)]) == 0
+  with open(d / 'still.json', encoding='utf-8') as f:
+    cam = json.load(f)
+  out = tmp_path / 'pub'
+  assert run('geo', d / 'still.kml', d / 'cone.geojson', '--out-dir', out, '--exclude', f'{cam["lat"]},{cam["lon"]},100') == 0
+  kml = open(out / 'still.kml').read()
+  assert '<PhotoOverlay' not in kml and '<Placemark' not in kml and '<Camera' not in kml
+  assert f'{cam["lat"]:.4f}' not in kml + open(out / 'cone.geojson').read()
+  far = tmp_path / 'far'   # a zone 1.5 km away changes nothing
+  lat2, lon2 = geo.from_enu(cam['lat'], cam['lon'], 1500.0, 0.0)
+  assert run('geo', d / 'still.kml', '--out-dir', far, '--exclude', f'{lat2},{lon2},100') == 0
+  kml2 = open(far / 'still.kml').read()
+  assert kml2.count('<Placemark>') == 2 and '<PhotoOverlay>' in kml2
+  assert f'{cam["lon"]:.7f}' in kml2
+
+
+def test_geo_csv_from_real_fixes(a_survey, drive_a, tmp_path):
+  src = tmp_path / 'fixes.csv'
+  with open(src, 'w', newline='') as f:
+    w = csv.writer(f)
+    w.writerow(['mono_s', 'latitude', 'longitude', 'speed_mps', 'vin'])
+    vin = car_vin(drive_a)   # the drive's real VIN, as a careless export would carry it
+    for fx in a_survey.fixes:
+      w.writerow([f'{fx.mono_s:.3f}', f'{fx.lat:.7f}', f'{fx.lon:.7f}', f'{fx.speed:.2f}', vin])
+  out = tmp_path / 'pub'
+  assert run('geo', src, '--out-dir', out, '--trim-m', '400', '--grid-m', '25') == 0
+  with open(out / 'fixes.csv', newline='') as f:
+    rows = list(csv.reader(f))
+  assert rows[0] == ['mono_s', 'latitude', 'longitude', 'speed_mps']   # the vin column is stripped
+  assert vin.lower() not in (out / 'fixes.csv').read_text().lower()
+  st, en = a_survey.fixes[0], a_survey.fixes[-1]
+  body = rows[1:]
+  assert 0 < len(body) < len(a_survey.fixes)
+  for r in body:
+    lat, lon = float(r[1]), float(r[2])
+    assert redact.snap(lat, lon, 25) == pytest.approx((lat, lon), abs=1e-7)
+    assert geo.haversine_m(lat, lon, st.lat, st.lon) > 400 and geo.haversine_m(lat, lon, en.lat, en.lon) > 400
+  # a table with a latitude but no longitude column cannot be redacted safely
+  bad = tmp_path / 'bad.csv'
+  with open(bad, 'w', newline='') as f:
+    csv.writer(f).writerows([['latitude', 'speed']] + [[f'{fx.lat:.7f}', f'{fx.speed:.2f}'] for fx in a_survey.fixes[:20]])
+  assert run('geo', bad, '--out-dir', tmp_path / 'bad_out') == 64
+
+
+def test_geo_strips_identifiers_and_bbox(a_geo, drive_a, tmp_path):
+  """A copy of the real GeoJSON with the real VIN and dongle-style properties added, and a bbox of the full track."""
+  with open(a_geo / 'track.geojson', encoding='utf-8') as f:
+    fc = json.load(f)
+  vin = car_vin(drive_a)
+  lats = [c[1] for ft in fc['features'] if ft['geometry']['type'] == 'LineString' for c in ft['geometry']['coordinates']]
+  lons = [c[0] for ft in fc['features'] if ft['geometry']['type'] == 'LineString' for c in ft['geometry']['coordinates']]
+  fc['bbox'] = [min(lons), min(lats), max(lons), max(lats)]
+  fc['features'][0]['properties'].update({'vin': vin, 'note': f'car {vin}', 'dongle_id': C2K19_DONGLE})   # real identifiers
+  src = tmp_path / 'in' / 'track.geojson'
+  src.parent.mkdir()
+  src.write_text(json.dumps(fc))
+  out = tmp_path / 'pub'
+  assert run('geo', src, '--out-dir', out, '--trim-m', '300', '--identifiers-from', drive_a) == 0
+  data = (out / 'track.geojson').read_text()
+  assert vin not in data and '"bbox"' not in data and 'dongle_id' not in data and C2K19_DONGLE not in data
+  with open(out / redact.GEO_REDACTION, encoding='utf-8') as f:
+    counts = json.load(f)['files'][0]['counts']
+  assert counts['bbox_removed'] == 1 and counts['properties_stripped'] >= 3
+
+
+def test_geo_leak_scan_deletes_outputs(a_geo, drive_a, tmp_path, monkeypatch, capsys):
+  with open(a_geo / 'track.geojson', encoding='utf-8') as f:
+    fc = json.load(f)
+  fc['features'][0]['properties']['note'] = car_vin(drive_a)
+  src = tmp_path / 'in' / 'track.geojson'
+  src.parent.mkdir()
+  src.write_text(json.dumps(fc))
+  monkeypatch.setattr(redact, 'strip_props', lambda d, rules: d)   # sabotage the property filter
+  out = tmp_path / 'pub'
+  assert run('geo', src, '--out-dir', out, '--identifiers-from', drive_a) == 2
+  assert not list(out.glob('*'))
+  assert 'LEAK' in capsys.readouterr().err
+
+
+def test_geo_usage_errors(a_geo, tmp_path):
+  assert run('geo', a_geo / 'track.kml', '--out-dir', tmp_path / 'o', '--exclude-last-gps', '300') == 64   # needs --identifiers-from
+  assert run('geo', a_geo / 'track.kml', a_geo / 'track.kml', '--out-dir', tmp_path / 'o') == 64           # same name twice
+  assert run('geo', a_geo / 'track.kml', '--out-dir', a_geo) == 64                                         # would overwrite
+  assert run('geo', tmp_path / 'missing.gpx', '--out-dir', tmp_path / 'o') == 64
+  other = tmp_path / 'track.txt'
+  shutil.copyfile(a_geo / 'track.gpx', other)
+  assert run('geo', other, '--out-dir', tmp_path / 'o') == 64                                              # unsupported type
+  assert run('geo', a_geo / 'track.gpx', '--out-dir', tmp_path / 'o', '--grid-m', '0.2') == 64
+
+
+def test_strip_userinfo_on_real_remote():
+  assert redact.strip_userinfo('https://github.com/commaai/openpilot.git') == 'https://github.com/commaai/openpilot.git'
+  assert redact.strip_userinfo('https://u:t@github.com/commaai/openpilot.git') == 'https://github.com/commaai/openpilot.git'
+  assert redact.git_host('git@github.com:commaai/openpilot.git') == 'github.com'
+
+
+def test_commitment_rule_is_reproducible(c2k, c2k_pub):
+  """Anyone holding the original and the seed can recompute the file commitments in REDACTION.json."""
+  seg = segments.resolve_inputs([c2k]).segments[0]
+  got = {(c['seg'], c['role']): c['commitment'] for c in record(c2k_pub)['original']['file_commitments']}
+  for role in ('rlog', 'fcamera'):
+    want = hashlib.sha256(SEED.encode() + ev.sha256_file(seg.files[role]).encode('ascii')).hexdigest()
+    assert got[(40, role)] == want
+
+
+# ---------------------------------------------------------------- audit additions (real recordings only)
+
+def test_path_trim_measured_on_one_receiver(c2k_survey):
+  """The 2018 log has 10 Hz u-blox and 1 Hz Android fixes ~3 m apart. Interleaved, they zig-zag and overstate the distance
+  driven (by ~18% on this segment), which would shorten the trimmed distance; the trim is measured on the u-blox track."""
+  fx = c2k_survey.fixes
+  ublox = [f for f in fx if f.service == 'gpsLocationExternal']
+  merged_m = geo.cumulative_distance_m([f.lat for f in fx], [f.lon for f in fx])[-1]
+  cum = geo.cumulative_distance_m([f.lat for f in ublox], [f.lon for f in ublox])
+  assert merged_m > 1.1 * cum[-1]   # the zig-zag is real on this recording
+  (w0, w1) = redact.remove_windows(fx, [], TRIM_M, c2k_survey.lo_s, c2k_survey.hi_s)
+  ts = [f.mono_s for f in ublox]
+
+  def dist_at(t):   # u-blox distance driven at mono time t (linear between 10 Hz fixes)
+    i = max(1, min(len(ts) - 1, next(k for k, x in enumerate(ts) if x >= t)))
+    return cum[i - 1] + (t - ts[i - 1]) / (ts[i] - ts[i - 1]) * (cum[i] - cum[i - 1])
+  assert dist_at(w0[1]) == pytest.approx(TRIM_M, abs=0.5)
+  assert dist_at(w1[0]) == pytest.approx(cum[-1] - TRIM_M, abs=0.5)
+
+
+def test_redaction_record_has_no_coordinates(c2k, c2k_pub, a_pub, c2k_survey, a_survey):
+  for out, sv, src in ((c2k_pub, c2k_survey, c2k), (a_pub, a_survey, None)):
+    rec = record(out)
+    assert rec['schema'] == redact.SCHEMA and rec['limitations'] == redact.LIMITATIONS
+    assert rec['seed_check'] == redact.seed_check(SEED.encode())
+    txt = json.dumps(rec)
+    for f in (sv.fixes[0], sv.fixes[-1]):
+      assert f'{f.lat:.4f}' not in txt and f'{f.lon:.4f}' not in txt
+    if src is not None:   # one commitment per original file (rlog and the real video)
+      assert len(rec['original']['file_commitments']) == sum(len(s.files) for s in segments.resolve_inputs([src]).segments) == 2
+
+
+def test_leak_scan_finds_real_identifiers_and_positions(drive_a, a_survey, a_pub, a_geo):
+  """The scan that guards every output finds the real VIN and the real start position in the original drive (as the
+  float64 pair the GPS message stores, and as text in geolocate's GPX), and finds neither in the redacted copy."""
+  route = segments.resolve_inputs([drive_a])
+  needles = redact.survey_needles(a_survey, route)
+  st = a_survey.fixes[0]
+  needles.add_coord('start_coordinates', st.lat, st.lon, TRIM_M)
+  orig = realdata.raw_log_bytes(out_log_or_src(drive_a))
+  assert set(redact.scan_bytes(orig, needles)) >= {'vin', 'start_coordinates'}
+  assert 'start_coordinates' in redact.scan_bytes(open(a_geo / 'track.gpx', 'rb').read(), needles)
+  assert redact.scan_bytes(realdata.raw_log_bytes(out_log(a_pub)), needles) == []
+  # a coordinate pair counts only when lat and lon are printed near each other
+  lat_s, lon_s = f'{st.lat:.4f}'.encode(), f'{st.lon:.4f}'.encode()
+  assert redact.scan_bytes(lat_s + b' ' * (2 * redact.COORD_STRING_WINDOW) + lon_s, needles) == []
+
+
+def test_grid_snapping_never_publishes_inside_a_zone(drive_a, a_survey, a_pub, tmp_path):
+  """A 300 m grid moves a point by up to 212 m: points just outside the 500 m start/end zones must not snap into them."""
+  out = tmp_path / 'g300'
+  assert redact_route(drive_a, out, '--grid-m', '300') == 0
+  st, en = a_survey.fixes[0], a_survey.fixes[-1]
+  kept = positions(out_log(out))
+  for _, lat, lon in kept:
+    assert geo.haversine_m(lat, lon, st.lat, st.lon) > TRIM_M and geo.haversine_m(lat, lon, en.lat, en.lon) > TRIM_M
+  # on this drive the guard does work: fewer positions are published than without the grid
+  assert len(kept) < len(positions(out_log(a_pub)))
+
+
+def test_verify_lineage_rejects_paths_outside_redacted_dir(drive_a, a_pub, tmp_path, capsys):
+  """A forger edits the published REDACTION.json to point an output at a file outside the copy."""
+  bad = tmp_path / 'esc'
+  shutil.copytree(a_pub, bad)
+  rec = record(bad)
+  rec['outputs'][0]['relpath'] = os.path.join('..', '..', 'etc', 'passwd')
+  ev.write_canonical(os.path.join(bad, redact.REDACTION), rec)
+  capsys.readouterr()
+  assert run('verify-lineage', drive_a, bad, '--seed', SEED) == 4
   assert 'outside the redacted folder' in capsys.readouterr().out
 
 
-def test_last_gps_positions_rejects_non_finite():
-  def init_with(raw: bytes):
-    return redact.InitInfo('', '', '', '', '', '', False, '', '', 0, {'LastGPSPosition': raw}, {}, [], b'')
-  nan = json.dumps({'latitude': float('nan'), 'longitude': 1.0}).encode()
-  ok = json.dumps({'latitude': 34.5, 'longitude': -118.5}).encode()
-  assert redact.last_gps_positions([init_with(nan)]) == []
-  assert redact.last_gps_positions([init_with(ok), init_with(ok)]) == [(34.5, -118.5)]
-
-
-def test_command_serial_tokens_ignore_plain_block_counts():
-  init = redact.InitInfo('', '', '', '', '', '', False, '', '', 0, {}, {
-    'df -h': b'/dev/sda1 25671908 1234567 Avail', 'lsblk -o NAME,SERIAL': b'mmcblk0 SN98765432 nvme0 123456789012'}, [], b'')
-  toks = {b for c, b in redact.build_needles(init, None, None).text if c == 'command_serial'}
-  assert toks == {b'sn98765432', b'123456789012'}
-
-
-def test_strip_userinfo():
-  assert redact.strip_userinfo('https://u:tok@github.com:8443/a/b.git') == 'https://github.com:8443/a/b.git'
-  assert redact.strip_userinfo('https://github.com/a/b.git') == 'https://github.com/a/b.git'
-  assert redact.strip_userinfo('git@github.com:a/b.git') == 'git@github.com:a/b.git'
-  assert redact.git_host('https://u:tok@github.com/a/b.git') == 'github.com'
-
-
-def test_route_without_gps_and_with_empty_log(tmp_path):
-  spec = fx.DriveSpec(sensitive=True, n_segments=2, seg_len_s=20.0)
-  segs = [[e for e in evs if e.which() not in ('gpsLocationExternal', 'gpsLocation')] for evs in fx.drive_events(spec)]
-  s = fx.write_route(str(tmp_path / 'src'), spec, segs, kinds=('rlog', 'qlog'))
-  open(os.path.join(s, f'{spec.route_id}--1', 'rlog.zst'), 'wb').close()
-  out = str(tmp_path / 'out')
-  assert run_logs(s, out) == 0
-  red = redaction(out)
-  assert any('no usable GPS' in w for w in red['warnings'])
-  assert [(t['seg'], t['role'], t['events_parsed']) for t in red['truncated_inputs']] == [(1, 'rlog', 0)]
-  assert red['gps_removed']['last_gps_position_found'] is True
+def test_road_frame_images_in_log_follow_video_rules(c2k, c2k_pub, tmp_path):
+  """2018 logs left FrameData.image empty; newer devices can embed road frames. Real JPEGs of the segment's own video are
+  put into the real narrowRoadCameraState events (k-th event <- k-th frame). Without --keep-video every embedded image is
+  cleared; with it, only those inside a removed window are."""
+  import subprocess
+  seg = segments.resolve_inputs([c2k]).segments[0]
+  win = record(c2k_pub)['gps_removed']['windows_mono']
+  evs = realdata.load_events(seg.files['rlog'])
+  cams = [e for e in evs if e.which() == 'narrowRoadCameraState']
+  assert len(cams) == 1200 and all(len(e.narrowRoadCameraState.image) == 0 for e in cams)
+  inside = lambda e: any(a <= e.logMonoTime / 1e9 <= b for a, b in win)  # noqa: E731
+  outs = [k for k, e in enumerate(cams) if not inside(e)]
+  pick = sorted(set(range(0, 1200, 200)) | set(outs[:2]))
+  assert any(k in outs for k in pick) and any(k not in outs for k in pick)
+  jd = tmp_path / 'jpg'
+  jd.mkdir()
+  sel = '+'.join(f'eq(n\\,{k})' for k in pick)
+  subprocess.run(['ffmpeg', '-v', 'error', '-f', 'hevc', '-i', seg.files['fcamera'], '-vf', f'select={sel}', '-vsync', '0',
+                  '-q:v', '8', str(jd / '%02d.jpg')], check=True)
+  jpgs = sorted(jd.glob('*.jpg'))
+  assert len(jpgs) == len(pick)
+  for k, j in zip(pick, jpgs, strict=True):
+    cams[k].narrowRoadCameraState.image = j.read_bytes()
+  src = tmp_path / 'src'
+  sd = src / os.path.basename(os.path.dirname(seg.files['rlog']))
+  realdata.write_events(sd / 'rlog.bz2', evs)
+  shutil.copyfile(seg.files['fcamera'], sd / 'fcamera.hevc')
+  for extra, want_kept in (((), 0), (('--keep-video',), sum(k in outs for k in pick))):
+    out = tmp_path / f'out{len(extra)}'
+    assert redact_route(src, out, *extra) == 0
+    imgs = [bytes(m.image) for _, w, m in timed(out_log(out)) if w == 'narrowRoadCameraState']
+    assert len(imgs) == 1200 and sum(len(x) > 0 for x in imgs) == want_kept
+    assert record(out)['per_service']['narrowRoadCameraState']['modified'] == len(pick) - want_kept
+    assert record(out)['gps_removed']['windows_mono'] == win

@@ -13,6 +13,12 @@ What a clean result shows: the files are unchanged since sealing, and the logs
 and video are structurally consistent with one unedited recording. It does NOT
 prove the recording was authentic before it was sealed.
 
+2018-format logs (EON, e.g. comma2k19) have no sentinels or initData, one EncodeIdx service for several encoders
+with every road/driver event written twice, and no keyframe flags or frame sizes. A log is treated as that format
+only if it has 2018-only services, no current-only service, no initData and no sentinel; then the sentinel and
+initData checks are SKIP (with the reason), EncodeIdx is checked per encoder type with the duplicates dropped, and
+keyframes are judged by their interval only. Any other log is held to the current loggerd invariants.
+
   evidence.py inventory ROOT [--route ID] [--prefer rlog|qlog] [--json OUT.json] [--md OUT.md] [--no-hash] [--no-video]
   evidence.py seal ROOT --case CASE_ID --operator TEXT [--route ID] [--out DIR] [--include-identifiers] [--salt-file PATH] [--no-video]
   evidence.py verify DIR
@@ -37,8 +43,9 @@ from openpilot.cereal.services import SERVICE_LIST
 from openpilot.tools.osint.common import TOOLKIT_VERSION
 from openpilot.tools.osint.common import evidence as ev
 from openpilot.tools.osint.common import frames, geo, gnss, privacy, segments
-from openpilot.tools.osint.common.camera import camera_model
-from openpilot.tools.osint.common.logio import ENCODE_SERVICES, ClockSample, EncodeEntry, InitInfo, ReadResult, init_info, read_log
+from openpilot.tools.osint.common.camera import camera_model, infer_device
+from openpilot.tools.osint.common.logio import (CAMERA_STATE_SERVICES, ENCODE_CAMERA_STATE, ENCODE_SERVICES, ENCODE_VIDEO_TYPES, LEGACY_ENCODE_TYPES,
+                                                LEGACY_MARKERS, ClockSample, EncodeEntry, InitInfo, ReadResult, init_info, read_log)
 from openpilot.tools.osint.common.report import Check, Report, Status
 from openpilot.tools.osint.common.timebase import fit_timebase, iso_utc
 
@@ -75,12 +82,20 @@ THRESHOLDS: dict = {
   'MAX_LISTED': 20,                  # gaps/ranges listed per check
 }
 
+# stamped when the message is created, then sent after slow work: proclogd.py calls new_message('procLog') and then
+# walks /proc (comma2k19: up to 0.10 s behind the services logged meanwhile). Ordered on their own only.
+LATE_STAMPED_SERVICES = ('procLog',)
 GAP_SERVICES = ('gpsLocationExternal', 'gpsLocation', 'clocks', 'narrowRoadEncodeIdx', 'carState', 'accelerometer')
 GPS_SERVICES = ('gpsLocationExternal', 'gpsLocation')
 ROAD_ENCODE_PREFERENCE = ('narrowRoadEncodeIdx', 'qNarrowRoadEncodeIdx', 'wideRoadEncodeIdx')
 SERVICE_CAMERA = {v: k for k, v in frames.CAMERA_ENCODE_SERVICE.items()}
 VIDEO_ROLES = ('fcamera', 'ecamera', 'dcamera', 'qcamera')
 VIDEO_CHECKS = ('VIDEO_FRAME_COUNT', 'VIDEO_KEYFRAMES', 'VIDEO_SIZES', 'VIDEO_RESOLUTION', 'QCAM_PTS')
+# services that only current (2019+) openpilot logs; a log with any of them is never treated as the 2018 format
+CURRENT_ONLY_SERVICES = frozenset({'modelV2', 'accelerometer', 'gyroscope', 'driverStateV2', 'pandaStates', 'managerState', 'selfdriveState',
+                                   'livePose', 'liveLocationKalman', 'onroadEvents', 'roadCameraState', 'peripheralState'})
+LEGACY_FORMAT_NOTE = ('2018 log format (EON, comma2k19 era): the logger wrote no sentinel events, and the released logs carry no initData. ' +
+                      'Detected from deprecated services only that format has and the absence of every current-only service.')
 INIT_FIELDS = ('dongle_id', 'device_type', 'version', 'git_commit', 'git_branch', 'git_remote', 'dirty', 'kernel_version', 'os_version',
                'wall_time_ns', 'params', 'commands', 'kernel_args')
 
@@ -123,9 +138,24 @@ class LogStats:
   global_back_n_warn: int = 0
   global_back_n_fail: int = 0
   encode_lag_max_s: float = 0.0    # how far EncodeIdx rows trail other services (loggerd queues them across rotation)
+  late_lag_max_s: dict = field(default_factory=dict)   # LATE_STAMPED_SERVICES -> how far they trail other services
   end_signal: int | None = None
   service_times: dict = field(default_factory=dict)   # service -> [mono ns] (primary log only)
-  order_marks: list = field(default_factory=list)     # (file_idx, which, mono) for GPS and road EncodeIdx (primary only)
+  order_marks: list = field(default_factory=list)     # (file_idx, which, mono) for GPS and road video EncodeIdx (primary only)
+  n_sentinels: int = 0
+  legacy_markers: list = field(default_factory=list)  # 2018-format services / encoder types found
+  current_markers: list = field(default_factory=list)  # current-only services found
+  encode_duplicates: dict = field(default_factory=dict)   # 'service (type)' -> exact duplicate EncodeIdx events (dropped)
+  encoder_types: dict = field(default_factory=dict)       # EncodeIdx service -> set of encoder types seen
+  encode_meta_rows: int = 0   # EncodeIdx rows with keyframe flags, len or timestampSof set (current loggerd always sets them)
+
+  @property
+  def legacy(self) -> bool:
+    """2018-format log: deprecated services of that era, no current-only service, no initData, no sentinel anywhere and
+    no EncodeIdx row with encoder metadata (2018 EncodeIdx left flags, len and timestampSof at 0; comma2k19: 0 of 3754 rows
+    set). A current log stripped of its modern services still carries that metadata, so it is not excused."""
+    return bool(self.legacy_markers) and not self.current_markers and self.init is None and self.n_sentinels == 0 and \
+      self.encode_meta_rows == 0
 
 
 @dataclass
@@ -134,7 +164,9 @@ class Streams:
   gps: dict = field(default_factory=lambda: {s: [] for s in GPS_SERVICES})
   clocks: list = field(default_factory=list)
   encode: dict = field(default_factory=dict)
-  camera_frame_ids: dict = field(default_factory=dict)   # seg -> set(frameId) of narrowRoadCameraState
+  camera_frame_ids: dict = field(default_factory=dict)   # (camera state service, seg) -> set(frameId)
+  camera_ts: dict = field(default_factory=dict)          # camera state service -> {frameId: (timestampSof, timestampEof)}
+  encode_duplicates: dict = field(default_factory=dict)  # (seg, service, type) -> exact duplicate events dropped
   sensor: str | None = None
 
 
@@ -149,14 +181,37 @@ def _expected_hz(service: str, kind: str) -> float | None:
   return s.frequency
 
 
+def _encode_type(e, w: str) -> str:
+  try:
+    return str(getattr(e, w).type)
+  except (capnp.KjException, AttributeError, ValueError):
+    return ''
+
+
+def _encode_key(e, w: str, mono: int) -> tuple | None:
+  try:
+    m = getattr(e, w)
+    return (mono, str(m.type), int(m.encodeId), int(m.frameId), int(m.segmentNum), int(m.segmentId), int(m.timestampSof),
+            int(m.timestampEof), int(m.flags), int(m.len))
+  except (capnp.KjException, AttributeError, ValueError):
+    return None
+
+
 def scan_log(seg_num: int, kind: str, path: str, primary: bool, streams: Streams | None) -> LogStats:
-  """One pass over one log file: sentinels, ordering, initData and (for the primary log) stream extraction."""
+  """One pass over one log file: sentinels, ordering, initData and (for the primary log) stream extraction.
+
+  EncodeIdx is ordered and counted per (service, encoder type): 2018 logs interleave several encoders in one service
+  and wrote every road and driver EncodeIdx event twice. Exact duplicates (every field and logMonoTime equal) are
+  dropped and counted; ENCODE_CONTINUITY judges whether they are expected for the log format."""
   rr = read_log(path)
   st = LogStats(seg_num, kind, path, primary, rr)
   thr = THRESHOLDS
   last_by_svc: dict[str, int] = {}
   run_max: int | None = None
   whichs: list[str] = []
+  enc_seen: set[tuple] = set()
+  legacy_found: set[str] = set()
+  current_found: set[str] = set()
   for idx, e in enumerate(rr.events):
     try:
       w = e.which()
@@ -164,17 +219,46 @@ def scan_log(seg_num: int, kind: str, path: str, primary: bool, streams: Streams
     except (capnp.KjException, ValueError):
       continue
     whichs.append(w)
+    if w == 'sentinel':
+      st.n_sentinels += 1
     if len(whichs) == 2 and w == 'sentinel':
       try:
         st.start_type = str(e.sentinel.type)
       except capnp.KjException:
         pass
-    prev = last_by_svc.get(w)
+    stream = w
+    etype = ''
+    if w in ENCODE_SERVICES:
+      etype = _encode_type(e, w)
+      stream = f'{w} ({etype})'
+      st.encoder_types.setdefault(w, set()).add(etype)
+      try:
+        m_ = getattr(e, w)
+        if m_.flags or m_.len or m_.timestampSof:
+          st.encode_meta_rows += 1
+      except (capnp.KjException, AttributeError, ValueError):
+        pass
+      if etype in LEGACY_ENCODE_TYPES:
+        legacy_found.add(f'{w}/{etype}')
+      key = _encode_key(e, w, mono)
+      if key is not None and key in enc_seen:
+        st.encode_duplicates[stream] = st.encode_duplicates.get(stream, 0) + 1
+        if streams is not None:
+          k = (seg_num, w, etype)
+          streams.encode_duplicates[k] = streams.encode_duplicates.get(k, 0) + 1
+        continue
+      if key is not None:
+        enc_seen.add(key)
+    elif w in LEGACY_MARKERS:
+      legacy_found.add(w)
+    elif w in CURRENT_ONLY_SERVICES:
+      current_found.add(w)
+    prev = last_by_svc.get(stream)
     if prev is not None and mono < prev:
-      b = st.svc_backsteps.setdefault(w, [0, 0.0, idx])
+      b = st.svc_backsteps.setdefault(stream, [0, 0.0, idx])
       b[0] += 1
       b[1] = max(b[1], (prev - mono) / 1e9)
-    last_by_svc[w] = mono if prev is None else max(prev, mono)
+    last_by_svc[stream] = mono if prev is None else max(prev, mono)
 
     if w == 'initData':
       if st.init is None:
@@ -190,6 +274,9 @@ def scan_log(seg_num: int, kind: str, path: str, primary: bool, streams: Streams
       # next segment, so they legitimately trail other services at segment starts. Their own order is checked above.
       if run_max is not None and mono < run_max:
         st.encode_lag_max_s = max(st.encode_lag_max_s, (run_max - mono) / 1e9)
+    elif w in LATE_STAMPED_SERVICES:
+      if run_max is not None and mono < run_max:
+        st.late_lag_max_s[w] = max(st.late_lag_max_s.get(w, 0.0), (run_max - mono) / 1e9)
     elif run_max is not None and mono < run_max:
       back = (run_max - mono) / 1e9
       st.global_back_max_s = max(st.global_back_max_s, back)
@@ -197,14 +284,15 @@ def scan_log(seg_num: int, kind: str, path: str, primary: bool, streams: Streams
         st.global_back_n_fail += 1
       elif back > thr['MONO_INTERLEAVE_TOL_S']:
         st.global_back_n_warn += 1
-    if w not in ENCODE_SERVICES:
+    if w not in ENCODE_SERVICES and w not in LATE_STAMPED_SERVICES:
       run_max = mono if run_max is None else max(run_max, mono)
 
     if not primary:
       continue
-    if w in GAP_SERVICES:
+    video_enc = w in ENCODE_SERVICES and etype in ENCODE_VIDEO_TYPES.get(w, ())
+    if w in GAP_SERVICES and (w not in ENCODE_SERVICES or video_enc):
       st.service_times.setdefault(w, []).append(mono)
-    if w in GPS_SERVICES or w in ROAD_ENCODE_PREFERENCE:
+    if w in GPS_SERVICES or (w in ROAD_ENCODE_PREFERENCE and video_enc):
       st.order_marks.append((idx, w, mono))
     if streams is None:
       continue
@@ -216,17 +304,22 @@ def scan_log(seg_num: int, kind: str, path: str, primary: bool, streams: Streams
         streams.clocks.append(ClockSample(mono, int(m.wallTimeNanos), bool(e.valid)))
       elif w in ENCODE_SERVICES:
         streams.encode.setdefault(w, []).append(EncodeEntry(
-          mono, w, int(m.frameId), str(m.type), int(m.encodeId), int(m.segmentNum), int(m.segmentId),
+          mono, w, int(m.frameId), etype, int(m.encodeId), int(m.segmentNum), int(m.segmentId),
           int(m.timestampSof), int(m.timestampEof), int(m.flags), int(m.len), seg_num))
-      elif w == 'narrowRoadCameraState':
-        streams.camera_frame_ids.setdefault(seg_num, set()).add(int(m.frameId))
-        s = str(m.sensor)
-        if streams.sensor is None and s != 'unknown':
-          streams.sensor = s
+      elif w in CAMERA_STATE_SERVICES:
+        fid = int(m.frameId)
+        streams.camera_frame_ids.setdefault((w, seg_num), set()).add(fid)
+        streams.camera_ts.setdefault(w, {})[fid] = (int(m.timestampSof), int(m.timestampEof))
+        if w == 'narrowRoadCameraState':
+          s = str(m.sensor)
+          if streams.sensor is None and s != 'unknown':
+            streams.sensor = s
     except (capnp.KjException, AttributeError, ValueError):
       continue
 
   st.n_events = len(whichs)
+  st.legacy_markers = sorted(legacy_found)
+  st.current_markers = sorted(current_found)
   if whichs:
     st.first_which = whichs[0]
     st.second_which = whichs[1] if len(whichs) > 1 else None
@@ -345,6 +438,44 @@ def provenance(init: InitInfo | None) -> dict:
   }
 
 
+def _enc_types(st: LogStats) -> list[set]:
+  """Encoder types seen per EncodeIdx service in this log (from the backstep/duplicate bookkeeping keys)."""
+  return [set(st.encoder_types.get(svc, ())) for svc in ENCODE_SERVICES]
+
+
+def _check_sentinels(st: LogStats, scope: str, is_last: bool) -> list[Check]:
+  checks: list[Check] = []
+  # 4 START_SENTINEL
+  want = 'startOfRoute' if st.seg_num == 0 else 'startOfSegment'
+  ok = st.first_which == 'initData' and st.second_which == 'sentinel' and st.start_type == want
+  evd = {'event0': st.first_which, 'event1': st.second_which, 'sentinel_type': st.start_type, 'expected': want,
+         'sentinels': st.n_sentinels, 'legacy_markers': st.legacy_markers, 'current_only_services': st.current_markers}
+  cav = ''
+  if not ok and st.n_sentinels == 0 and st.init is None:
+    cav = ('No initData and no sentinel anywhere in the file, and not the 2018 log format: loggerd writes both into every ' +
+           'segment, so this is not loggerd output as recorded (re-written, assembled from process outputs, or cut).')
+  checks.append(Check('START_SENTINEL', Status.PASS if ok else Status.FAIL,
+                      f'starts with initData + {want}' if ok else
+                      f'expected initData + sentinel {want}, found {st.first_which} + {st.second_which} {st.start_type or ""}'.strip(),
+                      scope, evd, caveat=cav))
+  # 5 END_SENTINEL
+  evd = {'last_event': st.last_which, 'sentinel_type': st.end_type, 'sentinel_signal': st.end_signal}
+  if st.end_type in ('endOfSegment', 'endOfRoute'):
+    if st.end_type == 'endOfRoute' and not is_last:
+      checks.append(Check('END_SENTINEL', Status.WARN, 'endOfRoute on a segment that is not the last one', scope, evd,
+                          caveat=('loggerd writes endOfRoute when it stops; a later segment of the same route needs explanation ' +
+                                  'unless segments were renumbered.')))
+    elif st.end_type == 'endOfSegment' and is_last:
+      checks.append(Check('END_SENTINEL', Status.PASS, f'ends with {st.end_type}', scope, evd,
+                          caveat='This is the last segment present but the route continued after it; see SEG_GAP.'))
+    else:
+      checks.append(Check('END_SENTINEL', Status.PASS, f'ends with {st.end_type}', scope, evd))
+  else:
+    checks.append(Check('END_SENTINEL', Status.WARN if is_last else Status.FAIL, f'no end sentinel (last event: {st.last_which})',
+                        scope, evd, caveat='An unclean shutdown leaves the final segment without an end sentinel.' if is_last else ''))
+  return checks
+
+
 def _check_logs(route, stats: list[LogStats]) -> list[Check]:
   checks: list[Check] = []
   last_seg = max((s.seg_num for s in route.segments), default=0)
@@ -369,35 +500,24 @@ def _check_logs(route, stats: list[LogStats]) -> list[Check]:
                           'Not the final segment: loggerd closes earlier segments cleanly, so this needs explanation.'))
     else:
       checks.append(Check('LOG_TRUNCATED', Status.PASS, f'{rel}: {rr.events_parsed} events, stream complete', scope, evd))
-    # 4 START_SENTINEL
-    want = 'startOfRoute' if st.seg_num == 0 else 'startOfSegment'
-    ok = st.first_which == 'initData' and st.second_which == 'sentinel' and st.start_type == want
-    evd = {'event0': st.first_which, 'event1': st.second_which, 'sentinel_type': st.start_type, 'expected': want}
-    checks.append(Check('START_SENTINEL', Status.PASS if ok else Status.FAIL,
-                        f'starts with initData + {want}' if ok else
-                        f'expected initData + sentinel {want}, found {st.first_which} + {st.second_which} {st.start_type or ""}'.strip(),
-                        scope, evd))
-    # 5 END_SENTINEL
-    evd = {'last_event': st.last_which, 'sentinel_type': st.end_type, 'sentinel_signal': st.end_signal}
-    if st.end_type in ('endOfSegment', 'endOfRoute'):
-      if st.end_type == 'endOfRoute' and not is_last:
-        checks.append(Check('END_SENTINEL', Status.WARN, 'endOfRoute on a segment that is not the last one', scope, evd,
-                            caveat=('loggerd writes endOfRoute when it stops; a later segment of the same route needs explanation ' +
-                                    'unless segments were renumbered.')))
-      elif st.end_type == 'endOfSegment' and is_last:
-        checks.append(Check('END_SENTINEL', Status.PASS, f'ends with {st.end_type}', scope, evd,
-                            caveat='This is the last segment present but the route continued after it; see SEG_GAP.'))
-      else:
-        checks.append(Check('END_SENTINEL', Status.PASS, f'ends with {st.end_type}', scope, evd))
+    # 4 START_SENTINEL, 5 END_SENTINEL
+    if st.legacy:
+      evd = {'event0': st.first_which, 'event1': st.second_which, 'last_event': st.last_which, 'sentinels': 0,
+             'legacy_markers': st.legacy_markers}
+      for cid in ('START_SENTINEL', 'END_SENTINEL'):
+        checks.append(Check(cid, Status.SKIP, '2018 log format: no sentinels', scope, evd, caveat=LEGACY_FORMAT_NOTE +
+                            ' Without sentinels a cut at the start or end of this log is visible only in SEG_DURATION and in the ' +
+                            'encoder segmentId (ENCODE_CONTINUITY).'))
     else:
-      checks.append(Check('END_SENTINEL', Status.WARN if is_last else Status.FAIL, f'no end sentinel (last event: {st.last_which})',
-                          scope, evd, caveat='An unclean shutdown leaves the final segment without an end sentinel.' if is_last else ''))
+      checks += _check_sentinels(st, scope, is_last)
     # 6 MONO_ORDER
     thr = THRESHOLDS
     svc = {k: {'count': v[0], 'max_back_s': round(v[1], 6), 'first_event_idx': v[2]} for k, v in sorted(st.svc_backsteps.items())}
     evd = {'service_backsteps': svc, 'max_cross_service_back_s': round(st.global_back_max_s, 6),
            'cross_service_back_warn': st.global_back_n_warn, 'cross_service_back_fail': st.global_back_n_fail,
-           'encode_idx_max_lag_s': round(st.encode_lag_max_s, 6), 'cross_service_excludes': list(ENCODE_SERVICES)}
+           'encode_idx_max_lag_s': round(st.encode_lag_max_s, 6), 'cross_service_excludes': list(ENCODE_SERVICES) + list(LATE_STAMPED_SERVICES),
+           'late_stamped_max_lag_s': {k: round(v, 6) for k, v in sorted(st.late_lag_max_s.items())},
+           'encode_idx_exact_duplicates': dict(sorted(st.encode_duplicates.items())), 'encode_idx_order': 'per (service, encoder type)'}
     tk = {k: thr[k] for k in ('MONO_INTERLEAVE_TOL_S', 'MONO_BACKSTEP_FAIL_S', 'ENCODE_LAG_WARN_S')}
     if svc or st.global_back_n_fail:
       what = ', '.join(f'{k} ({v["count"]}x, up to {v["max_back_s"]:.3f} s)' for k, v in svc.items()) or \
@@ -405,24 +525,34 @@ def _check_logs(route, stats: list[LogStats]) -> list[Check]:
       cav = '' if svc else ('Python publishers stamp CLOCK_MONOTONIC and C++ publishers CLOCK_BOOTTIME; if SUSPEND_DIVERGENCE ' +
                             'also warns, a device suspend explains cross-service steps.')
       checks.append(Check('MONO_ORDER', Status.FAIL, f'logMonoTime goes backwards: {what}', scope, evd, tk, caveat=cav))
-    elif st.global_back_n_warn or st.encode_lag_max_s > thr['ENCODE_LAG_WARN_S']:
+    elif st.global_back_n_warn or st.encode_lag_max_s > thr['ENCODE_LAG_WARN_S'] or \
+         any(v > thr['ENCODE_LAG_WARN_S'] for v in st.late_lag_max_s.values()):
       parts = []
       if st.global_back_n_warn:
         parts.append(f'{st.global_back_n_warn} cross-service steps back up to {st.global_back_max_s:.3f} s')
       if st.encode_lag_max_s > thr['ENCODE_LAG_WARN_S']:
         parts.append(f'EncodeIdx written up to {st.encode_lag_max_s:.3f} s behind other services')
+      for k, v in sorted(st.late_lag_max_s.items()):
+        if v > thr['ENCODE_LAG_WARN_S']:
+          parts.append(f'{k} stamped up to {v:.3f} s before it was written')
       checks.append(Check('MONO_ORDER', Status.WARN, '; '.join(parts), scope, evd, tk,
                           caveat=('Heavy load can delay logging, and loggerd queues EncodeIdx while encoders roll over to a new ' +
                                   'segment; every service is still in order on its own.')))
     else:
-      checks.append(Check('MONO_ORDER', Status.PASS, 'every service in time order', scope, evd, tk))
+      what = 'every service in time order' + (' (EncodeIdx per encoder type)' if any(len(t) > 1 for t in _enc_types(st)) else '')
+      checks.append(Check('MONO_ORDER', Status.PASS, what, scope, evd, tk))
   return checks
 
 
 def _check_init(stats: list[LogStats]) -> Check:
   with_init = [s for s in stats if s.init is not None]
   if not with_init:
-    return Check('INITDATA_CONSISTENT', Status.FAIL, 'no initData in any log', 'route')
+    if all(s.legacy for s in stats):
+      return Check('INITDATA_CONSISTENT', Status.SKIP, '2018 log format: no initData in any log, device provenance not recorded', 'route',
+                   {'legacy_logs': [f'seg {s.seg_num} {s.kind}' for s in stats]}, caveat=LEGACY_FORMAT_NOTE)
+    return Check('INITDATA_CONSISTENT', Status.FAIL, 'no initData in any log', 'route',
+                 {'logs': [f'seg {s.seg_num} {s.kind}' for s in stats]},
+                 caveat='loggerd writes initData at the start of every segment; logs without it are not loggerd output as recorded.')
   ref = with_init[0].init
   assert ref is not None
   diffs: dict[str, list[str]] = {}
@@ -432,7 +562,8 @@ def _check_init(stats: list[LogStats]) -> Check:
       continue
     names = [f for f in INIT_FIELDS if getattr(s.init, f) != getattr(ref, f)] or ['other initData fields']
     diffs[f'seg {s.seg_num} {s.kind}'] = names
-  missing = [f'seg {s.seg_num} {s.kind}' for s in stats if s.init is None]
+  # a 2018-format log never has initData, so its absence there is not evidence of editing; a current log without it is
+  missing = [f'seg {s.seg_num} {s.kind}' for s in stats if s.init is None and not s.legacy]
   evd = {'reference': f'seg {with_init[0].seg_num} {with_init[0].kind}', 'differs': diffs, 'without_initData': missing}
   if diffs:
     fields = sorted({f for v in diffs.values() for f in v})
@@ -491,7 +622,15 @@ def _check_durations(route, stats: list[LogStats]) -> list[Check]:
       continue
     dur = (st.last_mono - st.first_mono) / 1e9
     evd = {'duration_s': round(dur, 3), 'log': st.kind}
-    if st.seg_num == last_seg and st.end_type != 'endOfSegment':
+    if st.legacy:
+      # no sentinels: whether this was the drive's last segment is unknown, so the duration is always tested
+      evd['log_format'] = '2018'
+      ok = thr['SEG_DURATION_MIN_S'] <= dur <= thr['SEG_DURATION_MAX_S']
+      out.append(Check('SEG_DURATION', Status.PASS if ok else Status.WARN, f'{dur:.1f} s' + ('' if ok else
+                       f', outside [{t["min_s"]:.0f}, {t["max_s"]:.0f}] s'), scope, evd, t,
+                       caveat='' if ok else ('2018 log format has no sentinels, so a cut start or end shows only here and in the ' +
+                                             'encoder segmentId; a short final segment of a drive is normal.')))
+    elif st.seg_num == last_seg and st.end_type != 'endOfSegment':
       out.append(Check('SEG_DURATION', Status.INFO, f'final segment, {dur:.1f} s', scope, evd, t))
     elif thr['SEG_DURATION_MIN_S'] <= dur <= thr['SEG_DURATION_MAX_S']:
       out.append(Check('SEG_DURATION', Status.PASS, f'{dur:.1f} s', scope, evd, t))
@@ -537,19 +676,33 @@ def _check_service_gaps(stats: list[LogStats]) -> list[Check]:
   return out
 
 
-def _check_encode(streams: Streams) -> list[Check]:
+def _encode_camera(svc: str, etype: str) -> tuple[str, str | None]:
+  """(label, camera state service whose frame ids this encoder indexes, or None) for one EncodeIdx (service, type)."""
+  cam = SERVICE_CAMERA[svc]
+  if etype in frames.CAMERA_ENCODE_TYPES.get(cam, ()) or not etype:
+    return cam, ENCODE_CAMERA_STATE.get(svc)
+  if etype == 'frontDEPRECATED':   # 2018: the driver camera's encoder, logged in the single EncodeIdx service
+    return 'dcamera', 'cabinCameraState'
+  return f'{cam} {etype}', None
+
+
+def _check_encode(streams: Streams, stats: list[LogStats]) -> list[Check]:
   out = []
+  legacy_seg = {s.seg_num for s in stats if s.primary and s.legacy}
   for svc in ENCODE_SERVICES:
     entries = streams.encode.get(svc)
     if not entries:
       continue
-    cam = SERVICE_CAMERA[svc]
-    by_seg: dict[int, list[EncodeEntry]] = {}
+    groups: dict[tuple[int, str], list[EncodeEntry]] = {}
     for e in entries:
-      by_seg.setdefault(e.log_seg, []).append(e)
-    for seg, es in sorted(by_seg.items()):
+      groups.setdefault((e.log_seg, e.enc_type), []).append(e)
+    for (seg, etype), es in sorted(groups.items()):
       es = sorted(es, key=lambda e: e.mono)
-      scope = f'seg {seg} {cam}'
+      label, cam_state = _encode_camera(svc, etype)
+      scope = f'seg {seg} {label}'
+      name = svc if len({t for s_, t in groups if s_ == seg}) == 1 else f'{svc} ({etype})'
+      dups = streams.encode_duplicates.get((seg, svc, etype), 0)
+      legacy = seg in legacy_seg
       fid_gaps, fid_bad = _step_gaps([e.frame_id for e in es])
       eid_gaps, eid_bad = _step_gaps([e.encode_id for e in es])
       sid_gaps: list[list[int]] = []
@@ -569,20 +722,24 @@ def _check_encode(streams: Streams) -> list[Check]:
         g, b = _step_gaps(sids)
         sid_gaps += g
         sid_bad += b
-      cam_ids = streams.camera_frame_ids.get(seg, set()) if svc in ('narrowRoadEncodeIdx', 'qNarrowRoadEncodeIdx') else set()
+      cam_ids = streams.camera_frame_ids.get((cam_state, seg), set()) if cam_state else set()
       missing_fids = [i for a, b in fid_gaps for i in range(a, b + 1)]
       in_camera = [i for i in missing_fids if i in cam_ids]
-      evd = {'rows': len(es), 'frame_id_gaps': _lim(fid_gaps), 'frame_id_missing': len(missing_fids), 'frame_id_backsteps': fid_bad,
-             'encode_id_gaps': _lim(eid_gaps), 'encode_id_backsteps': eid_bad, 'segment_id_gaps': _lim(sid_gaps),
+      evd = {'service': svc, 'encoder_type': etype, 'rows': len(es), 'frame_id_gaps': _lim(fid_gaps), 'frame_id_missing': len(missing_fids),
+             'frame_id_backsteps': fid_bad, 'encode_id_gaps': _lim(eid_gaps), 'encode_id_backsteps': eid_bad, 'segment_id_gaps': _lim(sid_gaps),
              'segment_id_backsteps': sid_bad, 'segment_id_start': sid_start, 'missing_frames_seen_by_camera': _lim(_ranges(in_camera)),
-             'route_start_skipped_segment_ids': leading_drop}
+             'camera_state': cam_state if cam_ids else None, 'route_start_skipped_segment_ids': leading_drop,
+             'exact_duplicates_dropped': dups, 'log_format': '2018' if legacy else 'current'}
       problems = []
       if eid_gaps or eid_bad:
         problems.append(f'encodeId gaps {_count(eid_gaps)} / backsteps {eid_bad}')
       if sid_gaps or sid_bad:
         problems.append(f'segmentId gaps {_count(sid_gaps)} / backsteps {sid_bad}')
       if in_camera:
-        problems.append(f'{len(in_camera)} frames captured by the camera but missing from {svc}')
+        problems.append(f'{len(in_camera)} frames captured by the camera but missing from {name}')
+      if dups and not legacy:
+        # loggerd.cc writes one EncodeIdx per encoded frame (selfdrive/test/test_onroad.py asserts frameId steps of 1)
+        problems.append(f'{dups} exact duplicate events')
       warns = []
       if missing_fids and not in_camera:
         warns.append(f'{len(missing_fids)} camera frames dropped ({len(fid_gaps)} gaps)')
@@ -590,17 +747,27 @@ def _check_encode(streams: Streams) -> list[Check]:
         warns.append(f'route starts at segmentId {leading_drop[1] + 1} (a keyframe)')
       if fid_bad:
         problems.append(f'frameId steps back {fid_bad}x')
+      partial_dups = legacy and 0 < dups < len(es)
+      if partial_dups:
+        # comma2k19: fullHEVC 1200 of 1200 rows doubled, frontDEPRECATED 627 of 627, fullLosslessClipDEPRECATED 0 of 100
+        warns.append(f'{dups} of {len(es)} rows logged twice (the 2018 logger doubled every row of an encoder or none)')
+      dup_note = f'; {dups} exact duplicates dropped (the 2018 logger wrote each EncodeIdx event twice)' if dups and legacy and not partial_dups else ''
       if problems:
         cav = 'Encoder counters step by one per encoded frame; missing rows need explanation.'
         if in_camera and not (eid_gaps or eid_bad or sid_gaps or sid_bad):
           cav += ' encoderd also skips frames it falls behind on (logged as encoder lag), which leaves encoder counters continuous.'
+        if dups and not legacy:
+          cav += ' Current loggerd writes each EncodeIdx event once; a duplicated event points to an edited log.'
         out.append(Check('ENCODE_CONTINUITY', Status.FAIL, '; '.join(problems), scope, evd, caveat=cav))
       elif warns:
-        out.append(Check('ENCODE_CONTINUITY', Status.WARN, '; '.join(warns), scope, evd,
-                         caveat=('Camera frame drops are normal under load; encoder counters are continuous. At the start of a route ' +
-                                 'loggerd discards frames until the first keyframe if it subscribed late.')))
+        cav = ('Camera frame drops are normal under load; encoder counters are continuous. At the start of a route ' +
+               'loggerd discards frames until the first keyframe if it subscribed late.')
+        if partial_dups:
+          cav += (' A 2018 log with some rows of an encoder doubled and others not had single EncodeIdx events removed or ' +
+                  'added after recording; the frames themselves are still all indexed.')
+        out.append(Check('ENCODE_CONTINUITY', Status.WARN, '; '.join(warns) + dup_note, scope, evd, caveat=cav))
       else:
-        out.append(Check('ENCODE_CONTINUITY', Status.PASS, f'{len(es)} rows, counters continuous', scope, evd))
+        out.append(Check('ENCODE_CONTINUITY', Status.PASS, f'{name}: {len(es)} rows, counters continuous' + dup_note, scope, evd))
   return out
 
 
@@ -613,7 +780,7 @@ def _scrub_path(msg: str | None, path: str) -> str | None:
   return msg
 
 
-def _video_checks(route, streams: Streams, device_type: str | None, no_video: bool) -> list[Check]:
+def _video_checks(route, streams: Streams, device_type: str | None, no_video: bool, legacy_segs: frozenset = frozenset()) -> list[Check]:
   if no_video:
     return [Check(c, Status.SKIP, '--no-video given', 'route') for c in VIDEO_CHECKS]
   vids = [(seg, role, seg.files[role]) for seg in route.segments for role in VIDEO_ROLES if role in seg.files]
@@ -625,9 +792,11 @@ def _video_checks(route, streams: Streams, device_type: str | None, no_video: bo
   sensor = streams.sensor
   for seg, role, path in vids:
     svc = frames.CAMERA_ENCODE_SERVICE[role]
-    if svc not in tables:
-      tables[svc] = frames.build_frame_table(streams.encode.get(svc, []), role)
-    rows = sorted((f for f in tables[svc] if f.seg_num == seg.seg_num), key=lambda f: f.frame_idx)
+    if role not in tables:
+      # only the encoder type that wrote this camera's video (2018 logs carry several encoders in one service)
+      tables[role] = frames.build_frame_table(frames.camera_entries(streams.encode, role), role)
+    rows = sorted((f for f in tables[role] if f.seg_num == seg.seg_num), key=lambda f: f.frame_idx)
+    meta = all(r.encoder_meta for r in rows)
     scope = f'seg {seg.seg_num} {role}'
     name = os.path.basename(path)
     try:
@@ -648,6 +817,33 @@ def _video_checks(route, streams: Streams, device_type: str | None, no_video: bo
     if not rows:
       skip = ('VIDEO_KEYFRAMES', 'QCAM_PTS') if role == 'qcamera' else ('VIDEO_KEYFRAMES', 'VIDEO_SIZES')
       out += [Check(c, Status.SKIP, f'no {svc} rows for this segment', scope) for c in skip]
+    elif not meta and seg.seg_num not in legacy_segs:
+      # current loggerd logs keyframe flags and frame sizes for every frame; a current-format log without any is edited
+      evd = {'encode_rows': len(rows), 'encoder_meta': False, 'log_format': 'current'}
+      why = f'{name}: no {svc} row carries keyframe flags or a frame size, which current loggerd always logs'
+      cav = 'Zeroed encoder metadata hides the per-frame keyframe and size comparison; the log was rewritten.'
+      out.append(Check('VIDEO_KEYFRAMES', Status.FAIL, why, scope, evd, caveat=cav))
+      if role != 'qcamera':
+        out.append(Check('VIDEO_SIZES', Status.FAIL, why, scope, evd, caveat=cav))
+    elif not meta:
+      # 2018 EncodeIdx: flags and len are 0 on every row, so keyframes and sizes cannot be compared with the log
+      fk = sorted(vidx.keyframes)
+      exp = frames.expected_gop(role, vidx.width)
+      d = set(np.diff(fk).tolist()) if len(fk) >= 2 else set()
+      regular = len(fk) >= 2 and fk[0] == 0 and d == {exp}
+      evd = {'file_keyframes': len(fk), 'random_access_points': len(vidx.irap), 'keyframe_intervals': sorted(d)[:10], 'expected_gop': exp,
+             'encoder_meta': False}
+      why = 'this log format records no keyframe flags or frame sizes (EncodeIdx flags and len are 0)'
+      if regular:
+        out.append(Check('VIDEO_KEYFRAMES', Status.INFO, f'{name}: {len(fk)} keyframes every {exp} frames from frame 0; {why}', scope, evd,
+                         caveat='A regular keyframe interval matching the camera\'s encoder is consistent with original output, but ' +
+                                'without per-frame flags in the log a careful re-encode can reproduce it.'))
+      else:
+        out.append(Check('VIDEO_KEYFRAMES', Status.WARN, f'{name}: keyframe intervals {sorted(d)[:5]} (expected every {exp} from frame 0); ' +
+                         why, scope, evd, caveat='The camera\'s encoder writes a keyframe at a fixed interval; an irregular pattern ' +
+                         'points to a re-encode or a cut.'))
+      if role != 'qcamera':
+        out.append(Check('VIDEO_SIZES', Status.SKIP, f'{name}: {why}', scope, {'encoder_meta': False}))
     else:
       # 13 VIDEO_KEYFRAMES
       fk = set(vidx.keyframes)
@@ -694,7 +890,12 @@ def _video_checks(route, streams: Streams, device_type: str | None, no_video: bo
           st = Status.PASS if emax <= t['max_err_us'] else Status.FAIL
           out.append(Check('QCAM_PTS', st, f'{name}: pts vs EncodeIdx timestampEof max error {emax / 1000:.3f} ms', scope, evd, t))
     # 15 VIDEO_RESOLUTION
-    if not device_type or not sensor:
+    inferred = infer_device(device_type, sensor, role, (vidx.width, vidx.height)) if (vidx.width and vidx.height) else None
+    if (not device_type or not sensor) and inferred is not None:
+      evd = {'file': [vidx.width, vidx.height], 'device_type': device_type, 'sensor': sensor, 'inferred_from_size': list(inferred)}
+      out.append(Check('VIDEO_RESOLUTION', Status.INFO, f'{name}: {vidx.width}x{vidx.height}, which only the {inferred[0]} {role} has; ' +
+                       'the log does not name the device, so there is nothing to compare with', scope, evd))
+    elif not device_type or not sensor:
       out.append(Check('VIDEO_RESOLUTION', Status.SKIP, 'device type or sensor unknown', scope, {'device_type': device_type, 'sensor': sensor}))
     elif not vidx.width or not vidx.height:
       out.append(Check('VIDEO_RESOLUTION', Status.SKIP, f'{name}: ffprobe could not read the frame size', scope, {'file': name}))
@@ -799,7 +1000,8 @@ def _check_inventory(route, files, stats: list[LogStats], streams: Streams, gps_
   roles = Counter(f['role'] for v in files.values() for f in v)
   evd = {'route_id': route.route_id, 'segments': [s.seg_num for s in route.segments], 'missing_segments': route.missing,
          'files': n_files, 'bytes_total': total, 'files_by_role': dict(sorted(roles.items())), 'gps_service': gps_service,
-         'gps_fixes': len(fixes), 'gps_usable': len(kept), 'gps_dropped': drops, 'km_usable_gps': round(km, 3),
+         'gps_fixes': len(fixes), 'gps_fix_basis': fixes[0].fix_basis if fixes else None,
+         'gps_fixes_by_service': {k: len(v) for k, v in streams.gps.items() if v}, 'gps_usable': len(kept), 'gps_dropped': drops, 'km_usable_gps': round(km, 3),
          'km_steps_excluded': {'outage': steps_outage, 'parked': steps_parked},
          'utc_span': span, 'utc_span_basis': span_basis, 'timebase': {'source': tb.source, 'uncertainty_s': None if not np.isfinite(tb.uncertainty_s) else
                                         round(tb.uncertainty_s, 3), 'flags': tb.flags, 'notes': tb.notes},
@@ -808,6 +1010,17 @@ def _check_inventory(route, files, stats: list[LogStats], streams: Streams, gps_
   when = f'{span[0]} to {span[1]} ({unc}, {tb.source}' + (', GPS fixes only' if span_basis != 'logs' else '') + ')' if span else 'no GNSS time'
   return Check('INVENTORY', Status.INFO, (f'{len(route.segments)} segments, {n_files} files, {total / 1e6:.1f} MB, ' +
                                           f'{km:.2f} km with usable GPS, {when}'), 'route', evd)
+
+
+def _attach_camera_times(streams: Streams) -> None:
+  """Give each video EncodeIdx entry its camera state's timestamps (frames.build_frame_table falls back to them when
+  the EncodeIdx timestampSof is 0, as in 2018 logs)."""
+  for svc, entries in streams.encode.items():
+    ts_map = streams.camera_ts.get(ENCODE_CAMERA_STATE.get(svc, ''), {})
+    types = ENCODE_VIDEO_TYPES.get(svc, ())
+    for e in entries:
+      if e.enc_type in types and e.frame_id in ts_map:
+        e.cam_ts_sof, e.cam_ts_eof = ts_map[e.frame_id]
 
 
 def analyze(route: segments.RouteFiles, base: str, prefer: str = 'rlog', do_hash: bool = True, no_video: bool = False,
@@ -825,6 +1038,7 @@ def analyze(route: segments.RouteFiles, base: str, prefer: str = 'rlog', do_hash
       prim = primary_paths.get(seg.seg_num) == p
       stats.append(scan_log(seg.seg_num, kind, p, prim, streams if prim else None))
 
+  _attach_camera_times(streams)
   checks: list[Check] = []
   # 1 SEG_GAP
   nums = [s.seg_num for s in route.segments]
@@ -838,7 +1052,8 @@ def analyze(route: segments.RouteFiles, base: str, prefer: str = 'rlog', do_hash
                                 'the deleter also skips bookmarked (preserved) segments, which can leave gaps after them.')))
   elif nums and nums[0] != 0:
     checks.append(Check('SEG_GAP', Status.WARN, f'route starts at segment {nums[0]}', 'route', evd,
-                        caveat='Deleter rotation removes the oldest segments first.'))
+                        caveat='Deleter rotation removes the oldest segments first, or only part of the route was copied (an excerpt, ' +
+                               'such as a published dataset segment); ask for the earlier segments.'))
   elif continued:
     checks.append(Check('SEG_GAP', Status.WARN, f'segment {last_n} ends with endOfSegment: the route continued, later segments are not here',
                         'route', evd, caveat='An incomplete copy or upload explains this; ask for the later segments.'))
@@ -873,18 +1088,17 @@ def analyze(route: segments.RouteFiles, base: str, prefer: str = 'rlog', do_hash
   checks += _check_durations(route, stats)
   checks += _check_service_gaps(stats)
   # 11
-  enc = _check_encode(streams)
+  enc = _check_encode(streams, stats)
   checks += enc or [Check('ENCODE_CONTINUITY', Status.SKIP, 'no EncodeIdx in the logs', 'route')]
   # 12-16
   init = next((s.init for s in sorted(stats, key=lambda s: (s.seg_num, not s.primary)) if s.init is not None), None)
   device_type = init.device_type if init else None
-  checks += _video_checks(route, streams, device_type, no_video)
+  checks += _video_checks(route, streams, device_type, no_video, frozenset(s.seg_num for s in stats if s.primary and s.legacy))
   # 17
-  best, best_n = None, -1
-  for svc in GPS_SERVICES:
-    n = sum(1 for f in streams.gps[svc] if f.has_fix)
-    if streams.gps[svc] and n > best_n:
-      best, best_n = svc, n
+  # each stream's fix status is resolved first: a stream that never logged its fix flag (2018 u-blox, Android) is judged
+  # by evidence, so comma2k19 uses its 10 Hz u-blox fixes rather than the 1 Hz Android ones
+  streams.gps = {svc: gnss.apply_fix_evidence(sorted(fx, key=lambda f: f.mono_s)) for svc, fx in streams.gps.items()}
+  best = gnss.choose_service(streams.gps)
   checks.append(_check_suspend(stats, best))
   # 18
   checks.append(_check_inventory(route, files, stats, streams, best, init))
@@ -930,12 +1144,18 @@ def build_manifest(a: Analysis, base: str, case_id: str, operator: str, include_
       'files': a.files[seg.seg_num],
     })
   dongle = a.init.dongle_id if a.init else ''
+  dongle_source = 'initData' if dongle else None
+  if not dongle:
+    # logs without initData (2018 format): the dongle id is known only from the connect folder name '<dongle>|<route>',
+    # which anyone can rename, so the manifest says where it came from
+    dongle = next((s.dongle_hint for s in a.route.segments if s.dongle_hint), '') or ''
+    dongle_source = 'folder name (not in the logs)' if dongle else None
   m = {
     'schema': MANIFEST_SCHEMA, 'tool': TOOL, 'tool_version': TOOLKIT_VERSION, 'hash_alg': 'sha256', 'case_id': case_id,
     'sealed_utc': sealed_utc, 'operator': operator, 'route_id': a.route.route_id,
     'segments': segs, 'missing_segments': a.route.missing, 'provenance': provenance(a.init),
     'integrity_summary': summary_by_check(a.report.checks), 'report_sha256': report_sha256,
-    'report_digest_excludes': ['generated_utc'],
+    'report_digest_excludes': ['generated_utc'], 'dongle_id_source': dongle_source,
   }
   if include_identifiers:
     m['dongle_id'] = dongle
@@ -1020,7 +1240,7 @@ def cmd_seal(args) -> int:
     for p in (man_path, rep_path):
       with open(p, 'rb') as f:
         data += f.read().lower()
-    leaks = [i for i in privacy.collect_identifiers(a.init, None) if i.lower().encode() in data]
+    leaks = [i for i in privacy.collect_identifiers(a.init, None, a.route) if i.lower().encode() in data]
     if leaks:
       print((f'\nNOTE: {len(leaks)} device identifier(s) appear in file or folder names listed in the manifest or report ' +
              '(for example the connect layout "<dongle>|<route>"); rename copies before sharing them.'), file=sys.stderr)

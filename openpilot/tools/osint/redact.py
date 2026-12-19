@@ -4,7 +4,7 @@
   logs            rewrite a route's logs (and optionally its road video) without device, owner and vehicle
                   identifiers, cabin camera, audio, raw GNSS, and GPS near the start, the end, the last parked
                   position and user exclusion zones. Records exactly what changed in REDACTION.json.
-  geo             apply the same location rules to .geojson, .gpx and .csv files made by the other tools.
+  geo             apply the same location rules to .geojson, .gpx, .kml and .csv files made by the other tools.
   verify-lineage  re-run the redaction from the original with the same seed and policy and compare hashes, so
                   someone holding the original can confirm a published copy derives from it.
 
@@ -66,6 +66,7 @@ GEO_REDACTION = 'geo_redaction.json'
 MANIFEST = 'MANIFEST.json'
 MANIFEST_SHA = 'MANIFEST.json.sha256'
 CUSTODY = 'CUSTODY.jsonl'
+REPORT = 'INTEGRITY_REPORT.json'   # evidence.py's integrity report of the redacted copy
 
 ZSTD_LEVEL = 10
 LONG_STOP_S = 600.0
@@ -100,8 +101,30 @@ ROAD_CAMERA_STATES = ('narrowRoadCameraState', 'wideRoadCameraState')
 SENSITIVE_PARAM_PREFIXES = ('ApiCache_', 'Nav', 'CarParams', 'LastGPS', 'Location', 'Github', 'AssistNow', 'Access', 'Athena',
                             'Gsm', 'Ssh', 'SecOC', 'Prime', 'Hardware', 'Dongle')
 MIN_SEED_WARN_LEN = 12
-EXTRA_DROP_PUBLIC = tuple(sorted(s for s in _EVENT_FIELDS if s.startswith('customReserved')))   # fork payloads of unknown content
+# customReserved*: fork payloads of unknown content. can: raw vehicle bus traffic. Many cars broadcast their VIN on it in
+# plain ASCII (the real 2018 comma2k19 Toyota sends it every second on 0x580-0x582, opendbc VIN_PART_1..3; GM and VW have
+# VIN messages too), and some send navigation positions or tyre-sensor ids. No tool of this toolkit reads raw CAN: carState
+# carries the decoded signals, so the public level drops it.
+EXTRA_DROP_PUBLIC = tuple(sorted(s for s in _EVENT_FIELDS if s.startswith('customReserved') or s == 'can'))
 RAW_GNSS_IN_SCHEMA = tuple(s for s in privacy.RAW_GNSS_SERVICES if s in _EVENT_FIELDS)
+LOG_TEXT_SERVICES = ('logMessage', 'errorLogMessage')   # swaglog JSON: carries the dongle id and route folder on every line
+
+# Android / AGNOS system log entries about the radio, Wi-Fi, Bluetooth or location are dropped at the internal level (the
+# public level drops the whole service). The real 2018 comma2k19 log has telephony entries (RILJ, GsmSST) with the serving
+# cell's identity (MCC-MNC, TAC, cell id, PCI): public cell databases turn that into a position, inside the trimmed start
+# and end too. Matched case-insensitively on the tag or the message.
+OS_LOG_RADIO_TAG = re.compile(r'ril|gsm|cdma|lte|wcdma|phone|telephony|cell|dct|sst|wifi|wlan|wpa|supplicant|bluetooth|' +
+                              r'^bt|gnss|gps|location|nlp|modem|qmi|network|connectivity|netd|dhcp|imei|iccid|sim', re.I)
+OS_LOG_RADIO_MSG = re.compile(r'cellloc|cellidentity|cellinfo|registration_state|\b(tac|lac|cid|pci|mcc|mnc)\b|ssid|' +
+                              r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|imei|iccid|imsi|latitude|longitude', re.I)
+
+# VINs broadcast on CAN: 17 characters of ISO 3779 (no I, O or Q), found in one frame or in the concatenation of up to
+# three constant frames on consecutive addresses (Toyota 0x580-0x582), or in a multiplexed constant message (first byte
+# is the page, VW VIN_01). Frames whose payload is part of a found VIN are removed at the internal level.
+VIN_RE = re.compile(rb'[A-HJ-NPR-Z0-9]{17}')
+CAN_CONST_MAX_PAYLOADS = 4   # an address with at most this many distinct payloads over the route counts as constant
+CAN_VIN_RUN = 3
+VIN_FRAGMENT_MIN = 6
 
 LIMITATIONS = [
   'Road video can still show a home, the user\'s own vehicle, bystanders and licence plates. It is excluded by default; if ' +
@@ -111,6 +134,9 @@ LIMITATIONS = [
   'Reusing the same seed links releases to each other (same pseudonymous route id and dongle pseudonym).',
   'A redacted copy is not the original evidence: keep the sealed original privately; verify-lineage links the two.',
   'Video frames recorded inside removed GPS windows are listed in video_frames_in_trim_zones but are NOT cut.',
+  'The internal level keeps raw CAN. VIN broadcasts are removed where they appear as ASCII (in one frame, in consecutive ' +
+  'constant frames, or in a multiplexed message); a VIN split across unrelated addresses (e.g. GM) or encoded otherwise can ' +
+  'remain, as can other vehicle data on the bus. The public level drops raw CAN.',
 ]
 
 
@@ -244,8 +270,12 @@ class Needles:
 _SERIAL_TOKEN = re.compile(rb'[A-Za-z0-9]*\d[A-Za-z0-9]*')
 
 
-def build_needles(init: InitInfo | None, vin: str | None, orig_route_id: str | None) -> Needles:
+def build_needles(init: InitInfo | None, vin: str | None, orig_route_id: str | None, route: segments.RouteFiles | None = None) -> Needles:
+  """route adds the dongle ids in its folder and file names: logs without initData (2018 EON logs such as comma2k19) carry
+  the dongle id only there and in every swaglog line (logMessage ctx.dongle_id)."""
   n = Needles()
+  for seg in getattr(route, 'segments', None) or ():
+    n.add_text('dongle_id', seg.dongle_hint)
   if init is not None:
     n.add_text('dongle_id', init.dongle_id)
     n.add_text('dongle_id', init.params.get('DongleId'))
@@ -264,7 +294,7 @@ def build_needles(init: InitInfo | None, vin: str | None, orig_route_id: str | N
           if (len(tok) >= 8 and nd >= 4 and nd < len(tok)) or nd >= 12:
             n.add_text('command_serial', tok)
   n.add_text('vin', vin)
-  for x in privacy.collect_identifiers(init, vin):
+  for x in privacy.collect_identifiers(init, vin, route):
     n.add_text('identifier', x)
   n.add_text('route_id', orig_route_id)
   return n
@@ -383,6 +413,54 @@ class Survey:
   hi_s: float
   inits: list[InitInfo]
   vins: list[str]
+  can_vins: list[str] = field(default_factory=list)
+  can_vin_frames: frozenset = frozenset()   # (src, address, payload) of every CAN frame that carries part of a VIN
+  fix_basis: dict[str, str] = field(default_factory=dict)   # GPS service -> 'flag' or 'evidence'
+
+
+def _vin_ok(v: bytes) -> bool:
+  return sum(c in b'0123456789' for c in v) >= 3 and any(65 <= c <= 90 for c in v)
+
+
+def find_can_vins(payloads: dict[tuple[int, int], set[bytes]]) -> tuple[list[str], frozenset]:
+  """VINs broadcast on CAN, from the distinct payloads seen per (bus, address) over the route.
+
+  Returns the VINs and the (src, address, payload) frames that carry any part of them."""
+  vins: list[str] = []
+  frames_: set[tuple[int, int, bytes]] = set()
+
+  def search(parts: list[tuple[int, int, bytes, int]]) -> None:
+    # parts: (src, address, payload, offset of the payload's data in the concatenation)
+    cat = b''.join(p[2][p[3]:] for p in parts)
+    for m in VIN_RE.finditer(cat):
+      v = m.group()
+      if not _vin_ok(v):
+        continue
+      if v.decode() not in vins:
+        vins.append(v.decode())
+      pos = 0
+      for src, addr, pl, off in parts:
+        n = len(pl) - off
+        if pos < m.end() and pos + n > m.start():
+          frames_.add((src, addr, pl))
+        pos += n
+
+  const = {k: next(iter(v)) for k, v in payloads.items() if len(v) == 1}
+  for (src, addr), pls in sorted(payloads.items()):
+    for pl in sorted(pls):
+      search([(src, addr, pl, 0)])
+    if len(pls) <= CAN_CONST_MAX_PAYLOADS:   # multiplexed: first byte is the page index
+      search([(src, addr, pl, 1) for pl in sorted(pls, key=lambda x: x[:1])])
+    if (src, addr) in const:
+      run = [(src, addr, const[(src, addr)], 0)]
+      for k in range(1, CAN_VIN_RUN):
+        nxt = (src, addr + k)
+        if nxt not in const:
+          break
+        run.append((src, addr + k, const[nxt], 0))
+      if len(run) > 1:
+        search(run)
+  return vins, frozenset(frames_)
 
 
 def survey_logs(route: segments.RouteFiles) -> Survey:
@@ -390,6 +468,7 @@ def survey_logs(route: segments.RouteFiles) -> Survey:
   inits: list[InitInfo] = []
   seen_init: set[bytes] = set()
   vins: list[str] = []
+  can_payloads: dict[tuple[int, int], set[bytes]] = {}
   lo = hi = None
   for seg in route.segments:
     for kind in LOG_KINDS:
@@ -403,6 +482,11 @@ def survey_logs(route: segments.RouteFiles) -> Survey:
           if w in privacy.GPS_SERVICES:
             f = gnss.normalize(w, mono, m)
             by_key.setdefault((w, mono, f.lat, f.lon), f)
+          elif w == 'can':
+            for c in m:
+              s = can_payloads.setdefault((int(c.src), int(c.address)), set())
+              if len(s) <= CAN_CONST_MAX_PAYLOADS:
+                s.add(bytes(c.dat))
           elif w == 'initData':
             ii = init_info(m)
             if ii.raw not in seen_init:
@@ -415,10 +499,31 @@ def survey_logs(route: segments.RouteFiles) -> Survey:
         except (capnp.KjException, AttributeError, ValueError, UnicodeDecodeError):
           continue
   fixes: list[gnss.GpsFix] = []
+  basis: dict[str, str] = {}
   for svc in privacy.GPS_SERVICES:   # jump filtering within one source; the union keeps the earliest and latest fix of any
-    fixes += gnss.filter_fixes(sorted((f for (w, *_), f in by_key.items() if w == svc), key=lambda f: f.mono_s))[0]
+    # a stream that never logs its fix flag (2018 u-blox, Android) is judged by evidence, as load_drive does
+    fx = gnss.apply_fix_evidence(sorted((f for (w, *_), f in by_key.items() if w == svc), key=lambda f: f.mono_s))
+    if fx:
+      basis[svc] = 'evidence' if any(f.fix_basis == 'evidence' for f in fx) else 'flag'
+    fixes += gnss.filter_fixes(fx)[0]
   fixes.sort(key=lambda f: (f.mono_s, f.service))
-  return Survey(fixes, 0.0 if lo is None else max(0.0, lo / 1e9 - 1.0), 0.0 if hi is None else hi / 1e9 + 1.0, inits, vins)
+  can_vins, can_frames = find_can_vins(can_payloads)
+  return Survey(fixes, 0.0 if lo is None else max(0.0, lo / 1e9 - 1.0), 0.0 if hi is None else hi / 1e9 + 1.0, inits, vins,
+                can_vins, can_frames, basis)
+
+
+def survey_needles(sv: Survey, route: segments.RouteFiles, init: InitInfo | None = None, vin: str | None = None) -> Needles:
+  """Every identifier of the route: initData of each segment, carParams VINs, VINs broadcast on CAN (and the printable
+  pieces of the CAN frames that carry them, so the leak scan proves those frames are gone), dongle ids in file names."""
+  needles = build_needles(init, vin, route.route_id, route)
+  for ii in sv.inits:
+    needles.merge(build_needles(ii, None, None))
+  for v in sv.vins + sv.can_vins:
+    needles.add_text('vin', v)
+  for _, _, pl in sorted(sv.can_vin_frames):
+    for tok in re.findall(rb'[A-HJ-NPR-Z0-9]{%d,}' % VIN_FRAGMENT_MIN, pl):
+      needles.add_text('vin_can_fragment', tok)
+  return needles
 
 
 def last_gps_positions(inits: list[InitInfo]) -> list[tuple[float, float]]:
@@ -451,9 +556,16 @@ def remove_windows(fixes: list[gnss.GpsFix], zones: list[Zone], trim_m: float, l
     if math.hypot(*enu[-1]) <= z.radius_m:
       ws.append((fixes[-1].mono_s, hi))
   if trim_m > 0:
-    cum = geo.cumulative_distance_m([f.lat for f in fixes], [f.lon for f in fixes])
+    # distance travelled along ONE receiver's track: interleaving two receivers (the 2018 log has 10 Hz u-blox and 1 Hz
+    # Android fixes ~3 m apart) zig-zags between them and overstates the distance (1189 m vs 1011 m on comma2k19), which
+    # would shorten the trimmed distance. Fixes of other receivers before or after this track are inside [lo, hi] anyway.
+    by_svc: dict[str, list[gnss.GpsFix]] = {}
+    for f in fixes:
+      by_svc.setdefault(f.service, []).append(f)
+    track = max(sorted(by_svc.items()), key=lambda kv: len(kv[1]))[1]
+    cum = geo.cumulative_distance_m([f.lat for f in track], [f.lon for f in track])
     total = float(cum[-1])
-    ts = [f.mono_s for f in fixes]
+    ts = [f.mono_s for f in track]
 
     def t_at(d: float) -> float:
       k = int(bisect.bisect_left(cum, d))
@@ -534,6 +646,11 @@ class RewriteCtx:
   gps_removed: int = 0
   params_removed: set = field(default_factory=set)
   commands_removed: set = field(default_factory=set)
+  new_route_id: str = ''
+  can_vin_frames: frozenset = frozenset()
+  can_frames_removed: int = 0
+  os_log_radio_removed: int = 0
+  log_text_scrubbed: int = 0
 
   def __post_init__(self):
     self.starts = [w[0] for w in self.windows]
@@ -615,6 +732,31 @@ def edit_device_state(ds) -> bool:
   return True
 
 
+def scrub_log_text(text: str, ctx: RewriteCtx) -> str:
+  """A swaglog line with every identifier replaced: the dongle id by its pseudonym (as in initData), the original route
+  name by the pseudonymous one, anything else by 'REDACTED'. Longest needles first, case-insensitive."""
+  low = text.lower()
+  if not any(b.decode('utf-8') in low for _, b in ctx.needles.text):
+    return text
+  for cls, b in sorted(ctx.needles.text, key=lambda x: -len(x[1])):
+    v = b.decode('utf-8')
+    if v not in text.lower():
+      continue
+    if cls in ('dongle_id', 'identifier') and re.fullmatch(r'[0-9a-f]{16}', v):
+      new = dongle_pseudonym(ctx.seed, v)
+    elif cls == 'route_id' and ctx.new_route_id:
+      new = ctx.new_route_id
+    else:
+      new = 'REDACTED'
+    text = re.sub(re.escape(v), new, text, flags=re.I)
+  return text
+
+
+def os_log_radio(entry) -> bool:
+  """True for an Android/AGNOS system log entry about the radio, Wi-Fi, Bluetooth or location (see OS_LOG_RADIO_TAG)."""
+  return bool(OS_LOG_RADIO_TAG.search(str(entry.tag)) or OS_LOG_RADIO_MSG.search(str(entry.message)))
+
+
 def residual_identifier(data: bytes, needles: Needles) -> bool:
   low = data.lower()
   return any(b in low for _, b in needles.text)
@@ -662,6 +804,26 @@ def rewrite_events(events, ctx: RewriteCtx) -> list[bytes]:
           b = e.as_builder()
           g = getattr(b, w)
           g.latitude, g.longitude = lat_s, lon_s
+          modified = True
+      elif w == 'operatingSystemLog' and os_log_radio(e.operatingSystemLog):
+        ctx.os_log_radio_removed += 1
+        ctx.count(w, 'dropped')
+        continue
+      elif w in LOG_TEXT_SERVICES:
+        text = str(getattr(e, w))
+        clean = scrub_log_text(text, ctx)
+        if clean != text:
+          b = e.as_builder()
+          setattr(b, w, clean)
+          modified = True
+          ctx.log_text_scrubbed += 1
+      elif w == 'can' and ctx.can_vin_frames:
+        frames_ = list(e.can)
+        kept = [c for c in frames_ if (int(c.src), int(c.address), bytes(c.dat)) not in ctx.can_vin_frames]
+        if len(kept) != len(frames_):
+          ctx.can_frames_removed += len(frames_) - len(kept)
+          b = e.as_builder()
+          b.can = kept
           modified = True
       elif w == 'thumbnail' and in_windows(mono_s, ctx.windows, ctx.starts):
         ctx.count(w, 'dropped')   # road images inside a removed window may show home (internal level; public drops all)
@@ -766,11 +928,7 @@ def redact_logs(route: segments.RouteFiles, src_dir: str, out_dir: str, policy: 
   drive = load_drive(route, 'rlog', services={'encode'})
   init = drive.init
   survey = survey_logs(route)
-  needles = build_needles(init, drive.car_vin, route.route_id)
-  for ii in survey.inits:
-    needles.merge(build_needles(ii, None, None))
-  for v in survey.vins:
-    needles.add_text('vin', v)
+  needles = survey_needles(survey, route, init, drive.car_vin)
   new_id = pseudonymous_route_id(seed, route.route_id)
 
   fixes = survey.fixes
@@ -786,7 +944,10 @@ def redact_logs(route: segments.RouteFiles, src_dir: str, out_dir: str, policy: 
     if policy.exclude_last_gps_m > 0 else []
   last_gps = last_gps_all[0] if last_gps_all else None
   if policy.exclude_last_gps_m > 0 and last_gps is None:
-    warn.append('no decodable LastGPSPosition in initData; nothing excluded for --exclude-last-gps (use --exclude LAT,LON,R)')
+    warn.append('no decodable LastGPSPosition in initData; nothing excluded for --exclude-last-gps (use --exclude LAT,LON,R)'
+                if survey.inits or init is not None else
+                'these logs have no initData (2018 logs, or logs re-written by a replay), so the stored last parked position ' +
+                'cannot be read; nothing excluded for --exclude-last-gps (use --exclude LAT,LON,R for home)')
   for lg in last_gps_all:
     zones.append(Zone('last_gps', lg[0], lg[1], policy.exclude_last_gps_m))
   for a, b_, c in policy.zones:
@@ -811,7 +972,8 @@ def redact_logs(route: segments.RouteFiles, src_dir: str, out_dir: str, policy: 
     if hits:
       vframes[cam] = _ranges(hits)
 
-  ctx = RewriteCtx(policy, seed, needles, frozenset(policy.drop_services()), windows, zones)
+  ctx = RewriteCtx(policy, seed, needles, frozenset(policy.drop_services()), windows, zones, new_route_id=new_id,
+                   can_vin_frames=survey.can_vin_frames)
   truncated: list[dict] = []
   commitments: list[dict] = []
   outputs: list[str] = []
@@ -860,7 +1022,11 @@ def redact_logs(route: segments.RouteFiles, src_dir: str, out_dir: str, policy: 
       'dropped_residual_identifier': {k: ctx.residual[k] for k in sorted(ctx.residual)},
       'gps_removed': {'n_points': ctx.gps_removed, 'windows_mono': [[round(a, 3), round(b, 3)] for a, b in windows],
                       'zone_kinds': sorted({z.kind for z in zones}), 'last_gps_position_found': last_gps is not None},
+      'gps_fix_basis': {k: survey.fix_basis[k] for k in sorted(survey.fix_basis)},
       'params_removed': sorted(ctx.params_removed), 'commands_removed': len(ctx.commands_removed),
+      'identifiers': {'classes': sorted({c for c, _ in needles.text}), 'vin_broadcast_on_can': bool(survey.can_vins),
+                      'can_vin_frames_removed': ctx.can_frames_removed, 'os_log_radio_entries_dropped': ctx.os_log_radio_removed,
+                      'log_lines_scrubbed': ctx.log_text_scrubbed},
       'truncated_inputs': truncated, 'missing_segments': list(route.missing),
       'video': {'written': policy.keep_video,
                 'note': ('road video copied byte-for-byte (fcamera/ecamera) and qcamera.ts remuxed without audio or metadata; ' +
@@ -878,17 +1044,30 @@ def redact_logs(route: segments.RouteFiles, src_dir: str, out_dir: str, policy: 
       return _leak_abort(out_dir, hits, quiet)
 
     if custody:
+      # sealed the way evidence.py seal does (integrity report, manifest, ledger opened by a 'seal' entry), so that a
+      # recipient's `evidence.py verify` checks the published copy
+      from openpilot.tools.osint import evidence as evidence_tool
+      a = evidence_tool.analyze(segments.resolve_inputs([out_dir]), out_dir, 'rlog', True, False, {'command': 'redact'})
+      sealed = ev.utc_now_iso()
+      rep_path = os.path.join(out_dir, REPORT)
+      a.report.generated_utc = sealed
+      a.report.to_json(rep_path)
+      with open(rep_path, encoding='utf-8') as f:
+        rdig = evidence_tool.report_digest(json.load(f))
       man = _build_manifest(out_dir, new_id, route, operator, init, red_sha, orig_manifest, outputs)
+      man.update({'sealed_utc': sealed, 'report_sha256': rdig, 'report_digest_excludes': ['generated_utc'],
+                  'integrity_summary': evidence_tool.summary_by_check(a.report.checks)})
       man_path = os.path.join(out_dir, MANIFEST)
       ev.write_canonical(man_path, man)
       digest = ev.sha256_file(man_path)
       with open(os.path.join(out_dir, MANIFEST_SHA), 'w', encoding='utf-8') as f:
         f.write(f'{digest}  {MANIFEST}\n')
       ev.Ledger(os.path.join(out_dir, CUSTODY)).append(
-        operator, 'derived by redaction', [], [man_path, red_path], TOOL,
-        note='publication-safe derivative; the original is kept privately',
-        extra={'original_manifest_sha256': orig_manifest, 'redaction_sha256': red_sha, 'manifest_sha256': digest})
-      hits = leak_scan([man_path, os.path.join(out_dir, CUSTODY)], needles, out_dir)
+        operator, 'seal', [], [man_path, rep_path, red_path], TOOL,
+        note='publication-safe derivative made by redaction; the original is kept privately',
+        extra={'original_manifest_sha256': orig_manifest, 'redaction_sha256': red_sha, 'manifest_sha256': digest,
+               'derived_by': 'redaction'})
+      hits = leak_scan([man_path, rep_path, os.path.join(out_dir, CUSTODY)], needles, out_dir)
       if hits:
         return _leak_abort(out_dir, hits, quiet)
       src_ledger = os.path.join(src_dir, CUSTODY)
@@ -1327,10 +1506,23 @@ def redact_gpx(data: bytes, rules: GeoRules) -> bytes:
     if len(rte.findall(q('rtept'))) < 2:
       root.remove(rte)
       rules.counts['features_dropped'] += 1
-  # strip identifying elements, texts and attributes
+  _strip_xml(root, rules, ('bounds',))   # bounds: extent of the unredacted track
+  if ns:
+    ET.register_namespace('', ns)
+  ET.register_namespace('osint', export.OSINT_NS)
+  return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def _strip_xml(root, rules: GeoRules, extent_tags: tuple[str, ...]) -> None:
+  """Remove identifying elements (STRIP_PROPS names, also as KML <Data name=...>), extents of the unredacted data, and
+  any text or attribute that holds an identifier."""
   for parent in list(root.iter()):
     for c in list(parent):
-      if _local(c.tag).lower() in STRIP_PROPS or _local(c.tag) == 'bounds':   # bounds: extent of the unredacted track
+      tag = _local(c.tag)
+      if tag in extent_tags:
+        parent.remove(c)
+        rules.counts['bbox_removed'] += 1
+      elif tag.lower() in STRIP_PROPS or (tag in ('Data', 'SimpleData') and str(c.get('name', '')).lower() in STRIP_PROPS):
         parent.remove(c)
         rules.counts['properties_stripped'] += 1
   for el in root.iter():
@@ -1341,10 +1533,206 @@ def redact_gpx(data: bytes, rules: GeoRules) -> bytes:
       if rules.tainted(el.attrib[a]) or rules.tainted(a):
         del el.attrib[a]
         rules.counts['properties_stripped'] += 1
+
+
+KML_GX_NS = 'http://www.google.com/kml/ext/2.2'
+KML_GEOMETRY = frozenset({'Point', 'LineString', 'LinearRing', 'Polygon', 'MultiGeometry', 'Track', 'MultiTrack', 'Model'})
+KML_EXTENTS = ('LatLonBox', 'LatLonAltBox', 'LatLonQuad', 'Region')   # extents of the unredacted data, like a GeoJSON bbox
+KML_FEATURES = ('Placemark', 'PhotoOverlay', 'GroundOverlay', 'ScreenOverlay')
+
+
+def _kml_tuples(text: str | None) -> list[tuple[float, float, list[str]] | None]:
+  """KML <coordinates> 'lon,lat[,alt] ...' -> [(lat, lon, rest)] (None for an unparseable tuple)."""
+  out: list[tuple[float, float, list[str]] | None] = []
+  for t in (text or '').split():
+    parts = t.split(',')
+    try:
+      out.append((float(parts[1]), float(parts[0]), parts[2:]))
+    except (IndexError, ValueError):
+      out.append(None)
+  return out
+
+
+def redact_kml(data: bytes, rules: GeoRules) -> bytes:
+  """KML from geolocate.py (gx:Track time slider, LineString, Points, PhotoOverlay camera) or other tools.
+
+  Lines and tracks are cut into the runs outside the removed areas (as for GeoJSON). A Point, Polygon, Model, Camera or
+  LookAt with any protected vertex is removed, and so is the feature (Placemark, PhotoOverlay) that loses its geometry.
+  Region and LatLonBox extents of the unredacted data are removed."""
+  root = ET.fromstring(data)
+  ns = root.tag[1:].split('}', 1)[0] if root.tag.startswith('{') else ''
+  kq = (lambda t: f'{{{ns}}}{t}') if ns else (lambda t: t)
+  gq = lambda t: f'{{{KML_GX_NS}}}{t}'  # noqa: E731
+  parent = {c: p for p in root.iter() for c in p}
+  tag = _local
+
+  def fmt(lat: float, lon: float, rest: list[str], sep: str) -> str:
+    a, b = rules.out(lat, lon)
+    return sep.join([f'{b:.7f}', f'{a:.7f}'] + rest)
+
+  def track_coords(t) -> list[tuple[float, float, list[str]] | None]:
+    out: list[tuple[float, float, list[str]] | None] = []
+    for c in t:
+      if tag(c.tag) == 'coord':
+        p = (c.text or '').split()
+        try:
+          out.append((float(p[1]), float(p[0]), p[2:]))
+        except (IndexError, ValueError):
+          out.append(None)
+    return out
+
+  def coords_el(el):
+    return next((c for c in el if tag(c.tag) == 'coordinates'), None)
+
+  tracks = [el for el in root.iter() if tag(el.tag) == 'Track']
+  lines = [el for el in root.iter() if tag(el.tag) == 'LineString']
+  pts = [(x[0], x[1]) for t in tracks for x in track_coords(t) if x is not None]
+  if not pts:
+    pts = [(x[0], x[1]) for ls in lines for x in _kml_tuples(getattr(coords_el(ls), 'text', '')) if x is not None]
+  cum_at: dict[tuple[float, float], float] = {}
+  for xy, c in zip(pts, rules.set_track(pts), strict=True):
+    cum_at.setdefault((round(xy[0], 7), round(xy[1], 7)), c)
+
+  def removed(x) -> bool:
+    return x is None or rules.remove(x[0], x[1], cum_at.get((round(x[0], 7), round(x[1], 7))))
+
+  def detach(el) -> None:
+    p = parent.get(el)
+    if p is not None and el in list(p):
+      p.remove(el)
+
+  def put_runs(el, pieces: list, multi_local: str, multi_q) -> None:
+    """Replace el by the pieces: in place inside an existing Multi* container, else wrapped in a new one."""
+    p = parent[el]
+    i = list(p).index(el)
+    p.remove(el)
+    if not pieces:
+      return
+    if len(pieces) == 1:
+      p.insert(i, pieces[0])
+      parent[pieces[0]] = p
+    elif tag(p.tag) == multi_local:
+      for j, x in enumerate(pieces):
+        p.insert(i + j, x)
+        parent[x] = p
+    else:
+      m = ET.Element(multi_q)
+      for x in pieces:
+        m.append(x)
+        parent[x] = m
+      p.insert(i, m)
+      parent[m] = p
+
+  for t in tracks:
+    whens = [c for c in t if tag(c.tag) == 'when']
+    coords = [c for c in t if tag(c.tag) == 'coord']
+    vals = track_coords(t)
+    keep_other = [c for c in t if tag(c.tag) not in ('when', 'coord', 'angles', 'ExtendedData')]
+    if any(tag(c.tag) in ('angles', 'ExtendedData') for c in t):
+      rules.counts['properties_stripped'] += 1   # per-point arrays that would no longer line up with the kept points
+    paired = len(whens) == len(coords)
+    flags = [not removed(v) for v in vals]
+    rules.counts['points_dropped'] += flags.count(False)
+    pieces = []
+    for a, b in _runs(flags):
+      if b - a < 2:
+        rules.counts['points_dropped_short_run'] += b - a
+        continue
+      nt = ET.Element(t.tag, t.attrib)
+      for c in keep_other:
+        nt.append(c)
+      for k in range(a, b):
+        if paired:
+          nt.append(whens[k])
+        coords[k].text = fmt(vals[k][0], vals[k][1], vals[k][2], ' ')
+        nt.append(coords[k])
+      if not paired:
+        for w in whens:
+          nt.append(w)
+      pieces.append(nt)
+    put_runs(t, pieces, 'MultiTrack', gq('MultiTrack'))
+
+  for ls in lines:
+    ce = coords_el(ls)
+    vals = _kml_tuples(getattr(ce, 'text', ''))
+    flags = [not removed(v) for v in vals]
+    rules.counts['points_dropped'] += flags.count(False)
+    other = [c for c in ls if c is not ce]
+    pieces = []
+    for a, b in _runs(flags):
+      if b - a < 2:
+        rules.counts['points_dropped_short_run'] += b - a
+        continue
+      nl = ET.Element(ls.tag, ls.attrib)
+      for c in other:
+        nl.append(c)
+      nc = ET.SubElement(nl, ce.tag)
+      nc.text = ' '.join(fmt(*vals[k], ',') for k in range(a, b))
+      pieces.append(nl)
+    put_runs(ls, pieces, 'MultiGeometry', kq('MultiGeometry'))
+
+  # all-or-nothing geometry: a single position, or a shape whose meaning changes if a vertex is cut
+  for el in [e for e in root.iter() if tag(e.tag) in ('Point', 'Polygon', 'Model')]:
+    vals = [v for ce in el.iter() if tag(ce.tag) == 'coordinates' for v in _kml_tuples(ce.text)]
+    if tag(el.tag) == 'Model':
+      loc = next((c for c in el.iter() if tag(c.tag) == 'Location'), None)
+      vals = [_kml_lonlat(loc)] if loc is not None else []
+    if not vals or any(removed(v) for v in vals):
+      detach(el)
+      continue
+    for ce in el.iter():
+      if tag(ce.tag) == 'coordinates':
+        ce.text = ' '.join(fmt(*v, ',') for v in _kml_tuples(ce.text))
+    for loc in (c for c in el.iter() if tag(c.tag) == 'Location'):
+      _kml_set_lonlat(loc, rules)
+  for el in [e for e in root.iter() if tag(e.tag) in ('Camera', 'LookAt')]:
+    v = _kml_lonlat(el)
+    if v is not None and removed(v):
+      detach(el)
+      p = parent.get(el)
+      if p is not None and tag(p.tag) == 'PhotoOverlay':
+        detach(p)   # a photo overlay without its camera has nothing left to show
+        rules.counts['features_dropped'] += 1
+    elif v is not None:
+      _kml_set_lonlat(el, rules)
+
+  _strip_xml(root, rules, KML_EXTENTS)
+  # containers left empty, then features without geometry
+  for el in reversed([e for e in root.iter() if tag(e.tag) in ('MultiGeometry', 'MultiTrack')]):
+    if not any(tag(c.tag) in KML_GEOMETRY for c in el):
+      detach(el)
+  for el in [e for e in root.iter() if tag(e.tag) in KML_FEATURES]:
+    t = tag(el.tag)
+    has_geom = any(tag(c.tag) in KML_GEOMETRY for c in el)
+    if (t == 'Placemark' and not has_geom) or (t == 'PhotoOverlay' and not any(tag(c.tag) == 'Camera' for c in el)) or \
+       (t == 'GroundOverlay' and not any(tag(c.tag) in ('LatLonBox', 'LatLonQuad') for c in el)):
+      detach(el)
+      rules.counts['features_dropped'] += 1
   if ns:
     ET.register_namespace('', ns)
-  ET.register_namespace('osint', export.OSINT_NS)
+  ET.register_namespace('gx', KML_GX_NS)
   return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def _kml_lonlat(el) -> tuple[float, float, list[str]] | None:
+  lat = next((c.text for c in el if _local(c.tag) == 'latitude'), None)
+  lon = next((c.text for c in el if _local(c.tag) == 'longitude'), None)
+  try:
+    return (float(lat), float(lon), []) if lat is not None and lon is not None else None
+  except ValueError:
+    return None
+
+
+def _kml_set_lonlat(el, rules: GeoRules) -> None:
+  v = _kml_lonlat(el)
+  if v is None:
+    return
+  a, b = rules.out(v[0], v[1])
+  for c in el:
+    if _local(c.tag) == 'latitude':
+      c.text = f'{a:.7f}'
+    elif _local(c.tag) == 'longitude':
+      c.text = f'{b:.7f}'
 
 
 def redact_csv(text: str, rules: GeoRules) -> tuple[list[str], list[list[str]]]:
@@ -1403,12 +1791,7 @@ def route_context(path: str, route_id: str | None = None) -> tuple[Needles, list
   """Identifiers, initData of every segment, and GPS fixes from every rlog and qlog of the route."""
   route = _resolve([path], route_id)
   sv = survey_logs(route)
-  needles = build_needles(None, None, route.route_id)
-  for ii in sv.inits:
-    needles.merge(build_needles(ii, None, None))
-  for v in sv.vins:
-    needles.add_text('vin', v)
-  return needles, sv.inits, sv.fixes
+  return survey_needles(sv, route), sv.inits, sv.fixes
 
 
 def cmd_geo(args) -> int:
@@ -1419,8 +1802,8 @@ def cmd_geo(args) -> int:
   for p in args.inputs:
     if not os.path.isfile(p):
       raise UsageError(f'{p}: no such file')
-    if os.path.splitext(p)[1].lower() not in ('.geojson', '.json', '.gpx', '.csv'):
-      raise UsageError(f'{p}: unsupported file type (use .geojson, .gpx or .csv)')
+    if os.path.splitext(p)[1].lower() not in ('.geojson', '.json', '.gpx', '.kml', '.csv'):
+      raise UsageError(f'{p}: unsupported file type (use .geojson, .gpx, .kml or .csv)')
     if os.path.abspath(os.path.join(out_dir, os.path.basename(p))) == os.path.abspath(p):
       raise UsageError(f'{p}: output would overwrite the input; choose another --out-dir')
   needles = Needles()
@@ -1462,6 +1845,9 @@ def cmd_geo(args) -> int:
         elif ext == '.gpx':
           kind = 'gpx'
           export.write_guarded(dst, redact_gpx(raw, rules), identifiers=ids)
+        elif ext == '.kml':
+          kind = 'kml'
+          export.write_guarded(dst, redact_kml(raw, rules), identifiers=ids)
         else:
           kind = 'csv'
           header, rows = redact_csv(raw.decode('utf-8-sig'), rules)
@@ -1541,7 +1927,7 @@ def build_parser() -> argparse.ArgumentParser:
   lg.add_argument('--seed', required=True, help='secret seed; the same seed and policy give identical outputs')
   lg.add_argument('--keep-video', action='store_true', help='include road video (needs human review); dcamera is never copied')
   lg.add_argument('--operator', default='')
-  g = sub.add_parser('geo', help='apply the location rules to .geojson, .gpx and .csv files')
+  g = sub.add_parser('geo', help="apply the location rules to .geojson, .gpx, .kml and .csv files")
   g.add_argument('inputs', nargs='+', metavar='IN')
   g.add_argument('--out-dir', required=True)
   g.add_argument('--trim-m', type=_nonneg, default=0.0)

@@ -15,7 +15,7 @@ from datetime import datetime, UTC
 
 import numpy as np
 
-from openpilot.tools.osint.common.gnss import QCOM_UTC_UNCERTAINTY_S, UBLOX_LATENCY_S, GpsFix
+from openpilot.tools.osint.common.gnss import ANDROID_UTC_UNCERTAINTY_S, QCOM_UTC_UNCERTAINTY_S, UBLOX_LATENCY_S, GpsFix
 
 MIN_PAIRS = 10
 SLOPE_TOL_PPM = 200
@@ -159,6 +159,8 @@ def fit_timebase(fixes: list[GpsFix], clocks=None, allow_system_clock: bool = Fa
     source, lat_bound = 'gnss-ublox', UBLOX_LATENCY_S
   elif sources == {'qcomdiag'}:
     source, lat_bound = 'gnss-qcomdiag', QCOM_UTC_UNCERTAINTY_S
+  elif sources == {'android'}:
+    source, lat_bound = 'gnss-android', ANDROID_UTC_UNCERTAINTY_S
   else:
     source, lat_bound = 'gnss-other', QCOM_UTC_UNCERTAINTY_S
   m = np.array([p[0] for p in pairs])
@@ -184,6 +186,8 @@ def fit_timebase(fixes: list[GpsFix], clocks=None, allow_system_clock: bool = Fa
   drift = (longest.slope - 1.0) * 1e6
   mad = max(p.mad_s for p in pieces)
   unc = max(3 * MAD_SCALE * mad, lat_bound)
+  if source == 'gnss-android':
+    notes.append('Android location (2018 EON) UTC is whole seconds at 1 Hz; on comma2k19 it agrees with the u-blox fit to 0.06 s')
   if source == 'gnss-qcomdiag':
     flags.append('QCOM_LEAP_HARDCODED')
     notes.append('qcomdiag UTC uses a leap-second count hardcoded in openpilot; a stale value shifts all times by whole seconds')

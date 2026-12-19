@@ -1,696 +1,801 @@
+"""chrono.py on real recordings only (see conftest.py and common/realdata.py).
+
+- comma2k19: a raw 2018 rlog (u-blox fixes without fix flags, ubloxRaw NAV-PVT, ubloxGnss RXM-RAWX, device clocks,
+  legacy EncodeIdx) and its real fcamera.hevc, recorded in San Francisco on 2018-08-02 around 16:15 UTC.
+- CI drives A and B: process-replay outputs of two real January 2021 drives (decoded u-blox fixes and RXM-RAWX, no
+  clocks, no video). B starts while the receiver has no fix and never confirms its leap-second count.
+
+Tamper and spoof tests change a copy of a real recording the way a forger or spoofer would. Sun and shadow results are
+checked against published references: the NREL SPA worked example (Reda & Andreas 2004) and the Astronomical Almanac's
+low-precision solar coordinates.
+"""
+import contextlib
 import csv
+import io
 import json
+import math
 import os
-import struct
+import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
-from openpilot.cereal import log
 from openpilot.tools.osint import chrono
-from openpilot.tools.osint.common import fixtures as fx
-from openpilot.tools.osint.common import solar, timebase
+from openpilot.tools.osint.common import logio, realdata, segments, solar, timebase
 
-GPS_SERVICES = ('gpsLocationExternal', 'gpsLocation')
+HAVE_FFPROBE = shutil.which('ffprobe') is not None or os.path.exists('/usr/bin/ffprobe')
+needs_ffprobe = pytest.mark.skipif(not HAVE_FFPROBE, reason='ffprobe not installed')
+
+C2K19_DONGLE = realdata.C2K19_ROUTE.split('|')[0]
+C2K19_DIR = f'{realdata.C2K19_ROUTE}--{realdata.C2K19_SEGMENT}'
+A_DIR, B_DIR = realdata.ci_segment_dir('A'), realdata.ci_segment_dir('B')
+VIN_A = 'JTDKBRFU4H3043834'  # carParams.carVin of real drive A
+
+# NREL SPA, Reda & Andreas (2004), "Solar Position Algorithm for Solar Radiation Applications", NREL/TP-560-34302,
+# Table A5.1: 2003-10-17 12:30:30 local (UTC-7) at 39.742476 N, 105.1786 W, 1830.14 m -> topocentric zenith
+# 50.11162 deg, azimuth 194.34024 deg. The SPA example uses 820 mbar and 11 C for refraction; chrono uses a standard
+# atmosphere, which moves the elevation by under 0.005 deg here.
+SPA_UTC = '2003-10-17T19:30:30Z'
+SPA_LAT, SPA_LON = 39.742476, -105.1786
+SPA_AZ, SPA_EL = 194.34024, 90 - 50.11162
 
 
-def _write(tmp_path, spec, mutate=None, name='route'):
-  segs = fx.drive_events(spec)
-  if mutate is not None:
-    mutate(segs)
-  root = str(tmp_path / name)
-  fx.write_route(root, spec, segs=segs)
-  return root
+def almanac_sun(utc_s: float, lat: float, lon: float, refract: bool = True) -> tuple[float, float]:
+  """Sun azimuth and refracted elevation from the Astronomical Almanac's low-precision formulas for the Sun (section C,
+  'Low precision formulas for the Sun', stated accuracy 0.01 deg in 1950-2050) and its GMST formula, with Saemundsson's
+  refraction (Meeus, Astronomical Algorithms, eq. 16.4). Independent of common/solar.py (NOAA)."""
+  jd = utc_s / 86400.0 + 2440587.5
+  n = jd - 2451545.0
+  L = (280.460 + 0.9856474 * n) % 360
+  g = math.radians((357.528 + 0.9856003 * n) % 360)
+  lam = math.radians(L + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g))
+  eps = math.radians(23.439 - 0.0000004 * n)
+  ra = math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))
+  dec = math.asin(math.sin(eps) * math.sin(lam))
+  gmst_h = (18.697374558 + 24.06570982441908 * n) % 24
+  ha = math.radians(gmst_h * 15 + lon) - ra
+  la = math.radians(lat)
+  el = math.degrees(math.asin(math.sin(la) * math.sin(dec) + math.cos(la) * math.cos(dec) * math.cos(ha)))
+  az = math.degrees(math.atan2(-math.sin(ha), math.tan(dec) * math.cos(la) - math.sin(la) * math.cos(ha))) % 360
+  if not refract:
+    return az, el
+  return az, el + 1.02 / math.tan(math.radians(el + 10.3 / (el + 5.11))) / 60
 
 
-def _fit(tmp_path, root, *extra):
-  out = str(tmp_path / 'tb.json')
-  rc = chrono.main(['fit', root, '-o', out, *extra])
+# ---------------------------------------------------------------- helpers
+
+def run(argv: list[str]) -> tuple[int, str, str]:
+  out, err = io.StringIO(), io.StringIO()
+  with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    rc = chrono.main([str(a) for a in argv])
+  return rc, out.getvalue(), err.getvalue()
+
+
+def fit(root, out_dir, *extra) -> tuple[int, dict | None, str, str]:
+  out = os.path.join(out_dir, 'timebase.json')
+  if os.path.exists(out):
+    os.unlink(out)
+  rc, so, se = run(['fit', root, '-o', out, *extra])
   d = None
   if os.path.exists(out):
     with open(out) as f:
       d = json.load(f)
-  return rc, d
+  return rc, d, so, se
 
 
-def _checks(d, check_id):
-  return [c for c in d['report']['checks'] if c['check_id'] == check_id]
+def check(d: dict, check_id: str) -> dict:
+  cs = [c for c in d['report']['checks'] if c['check_id'] == check_id]
+  assert len(cs) == 1, (check_id, cs)
+  return cs[0]
 
 
-def _read_csv(path):
+def statuses(d: dict, check_id: str) -> list[str]:
+  return [c['status'] for c in d['report']['checks'] if c['check_id'] == check_id]
+
+
+def read_csv(path) -> list[dict]:
   with open(path, newline='') as f:
     return list(csv.DictReader(f))
 
 
-def _gps(segs):
-  for evs in segs:
-    for e in evs:
-      w = e.which()
-      if w in GPS_SERVICES:
-        yield e, getattr(e, w)
+def edited_c2k19(root, edit, video: bool = False):
+  """A copy of the real comma2k19 segment whose rlog events were changed by edit(events) and written back (zstd)."""
+  realdata.comma2k19_route(root, video=video)
+  p = root / C2K19_DIR / 'rlog.bz2'
+  evs = realdata.load_events(p)
+  edit(evs)
+  p.unlink()
+  realdata.write_events(root / C2K19_DIR / 'rlog.zst', evs)
+  return root
 
 
-def _solar_noon(day: str, lat: float, lon: float) -> float:
-  d0 = timebase.parse_iso_utc(day + 'T00:00:00Z')
-  ts = np.arange(d0, d0 + 86400, 10.0)
-  _, el = solar.sun_position(ts, lat, lon)
-  return float(ts[int(np.argmax(el))])
+def edited_ci(root, which: str, edit):
+  evs = realdata.ci_events(which)
+  edit(evs)
+  realdata.write_events(root / realdata.ci_segment_dir(which) / 'rlog.zst', evs)
+  return root
 
 
-def _insert(evs, e):
-  # keep the end sentinel last
-  evs.insert(len(evs) - 1, e)
+def shift_gps_utc(after_s: float, delta_ms: int, n: int | None = None):
+  """Edit: add delta_ms to the decoded GPS UTC (gpsLocationExternal and gpsLocation) from after_s seconds after the first
+  u-blox fix on (the first n u-blox fixes only, if n is given). The raw receiver messages are left alone."""
+  def edit(evs):
+    t0 = min(e.logMonoTime for e in evs if e.which() == 'gpsLocationExternal')
+    k = 0
+    for e, g in realdata.gps_events(evs):
+      if e.logMonoTime - t0 < after_s * 1e9 or (n is not None and k >= n):
+        continue
+      g.unixTimestampMillis = g.unixTimestampMillis + delta_ms
+      k += e.which() == 'gpsLocationExternal'
+  return edit
 
 
-# ---------------------------------------------------------------- fit
+# ---------------------------------------------------------------- shared real-data runs
 
-class TestFit:
-  def test_offset_and_drift(self, tmp_path):
-    # GNSS publish latency (0.1 s) is absorbed by the fit offset: it appears as a bias in absolute UTC.
-    spec = fx.DriveSpec(drift_ppm=50, gps_latency_s=0.1)
-    root = _write(tmp_path, spec)
-    fr = str(tmp_path / 'frames.csv')
-    rc, d = _fit(tmp_path, root, '--frames', fr)
-    assert rc == 0
+@pytest.fixture(scope='module')
+def c2k19_fit(_c2k19_master, tmp_path_factory):
+  out = tmp_path_factory.mktemp('c2k19_fit')
+  frames_csv = out / 'frames.csv'
+  rc, d, so, se = fit(_c2k19_master, out, '--frames', frames_csv)
+  return {'rc': rc, 'd': d, 'stdout': so, 'stderr': se, 'frames': read_csv(frames_csv), 'frames_raw': frames_csv.read_bytes(),
+          'tb_path': out / 'timebase.json', 'root': _c2k19_master}
+
+
+@pytest.fixture(scope='module')
+def ci_fits(_ci_masters, tmp_path_factory):
+  res = {}
+  for which in 'AB':
+    out = tmp_path_factory.mktemp(f'ci{which}_fit')
+    rc, d, so, se = fit(_ci_masters[which], out, '--frames', out / 'frames.csv')
+    res[which] = {'rc': rc, 'd': d, 'stdout': so, 'stderr': se, 'frames': read_csv(out / 'frames.csv'), 'root': _ci_masters[which],
+                  'tb_path': out / 'timebase.json'}
+  return res
+
+
+@pytest.fixture(scope='module')
+def c2k19_drive(_c2k19_master):
+  return logio.load_drive(segments.resolve_inputs([str(_c2k19_master)]))
+
+
+# ---------------------------------------------------------------- fit: unedited real recordings
+
+class TestFitC2k19:
+  def test_timebase_from_ublox(self, c2k19_fit):
+    d = c2k19_fit['d']
+    assert c2k19_fit['rc'] == 0
     tb = d['timebase']
-    assert tb['source'] == 'gnss-ublox'
-    assert tb['uncertainty_s'] == pytest.approx(0.2)
-    assert abs(tb['drift_ppm'] - 50) < 30
-    rows = _read_csv(fr)
-    row = next(r for r in rows if r['seg_num'] == '1' and r['frame_idx'] == '0')
-    truth = spec.utc(spec.mono0_s + spec.seg_len_s) - 0.1
-    assert float(row['utc_s']) == pytest.approx(truth, abs=0.005)
-    assert timebase.parse_iso_utc(row['utc_iso']) == pytest.approx(truth, abs=0.005)
-    assert row['uncertainty_s'] == '0.200'
-    assert row['mono_sof_s'] == f'{spec.mono0_s + spec.seg_len_s:.9f}'
-    assert list(rows[0].keys()) == chrono.FRAME_HEADER
-    # json structure
-    for k in ('timebase', 'clock_comparison', 'initdata_delta_s', 'nav_pvt', 'segments', 'report', 'limitations'):
-      assert k in d
-    assert d['nav_pvt'] is None
-    assert [s['seg_num'] for s in d['segments']] == [0, 1]
-    assert d['segments'][1]['utc_start'] == row['utc_iso']
-    assert d['limitations'] == chrono.LIMITATIONS
-    assert _checks(d, 'CLOCK_AGREEMENT')[0]['status'] == 'PASS'
-    assert _checks(d, 'INITDATA_WALLTIME')[0]['status'] == 'PASS'
-    assert _checks(d, 'GNSS_TIME_JUMP')[0]['status'] == 'PASS'
-    assert _checks(d, 'SLOPE')[0]['status'] == 'PASS'
-    assert _checks(d, 'GNSS_TIME_VALIDITY')[0]['status'] == 'SKIP'
+    assert tb['source'] == 'gnss-ublox' and tb['uncertainty_s'] == pytest.approx(0.2) and tb['flags'] == []
+    # all 579 u-blox fixes (10 Hz over 60 s) in one piece, not the 30 Android fixes; residual MAD 5 ms
+    assert len(tb['pieces']) == 1 and tb['pieces'][0]['n_pairs'] == 579
+    assert tb['pieces'][0]['mad_s'] < 0.01
+    assert d['report']['extra']['gps_service'] == 'gpsLocationExternal'
+    # comma2k19 names this route 2018-08-02--08-34-47 (local time); segment 40 starts 40 min later, 16:14:48 UTC = 09:14 PDT
+    seg = d['segments']
+    assert [s['seg_num'] for s in seg] == [40]
+    assert seg[0]['utc_start'].startswith('2018-08-02T16:14:48') and seg[0]['utc_end'].startswith('2018-08-02T16:15:48')
 
-  def test_summary_line(self, tmp_path, capsys):
-    spec = fx.DriveSpec(clock_offset_s=0.0)
-    rc, _ = _fit(tmp_path, _write(tmp_path, spec))
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert 'UTC fit from 200 GNSS fixes (ublox)' in out
-    assert 'uncertainty ±0.20 s' in out
-    assert 'system clock agreed within' in out
+  def test_drift_and_its_uncertainty(self, c2k19_fit):
+    s = check(c2k19_fit['d'], 'SLOPE')
+    # 60 s of 10 Hz fixes with 5 ms MAD: the drift (-5 ppm) is well inside its own ~19 ppm sigma
+    assert s['status'] == 'PASS'
+    assert abs(s['evidence']['drift_ppm']) < 20 and 10 < s['evidence']['drift_sigma_ppm'] < 30
 
-  def test_qcom(self, tmp_path):
-    spec = fx.DriveSpec(gps_service='gpsLocation')
-    rc, d = _fit(tmp_path, _write(tmp_path, spec))
+  def test_device_clock_vs_gnss(self, c2k19_fit):
+    d = c2k19_fit['d']
+    c = check(d, 'CLOCK_AGREEMENT')
+    assert c['status'] == 'PASS' and 'not independent' in c['caveat']
+    cmp = d['clock_comparison']
+    # the 2018 wall clock ran 0.657 s behind GNSS, steadily: 60 samples, no step
+    assert cmp['n'] == 60 and cmp['steps'] == [] and cmp['invalid_count'] == 0
+    assert cmp['median_delta_s'] == pytest.approx(-0.657, abs=0.01)
+    assert np.ptp([x[1] for x in cmp['deltas']]) < 0.05
+    assert 'system clock agreed within 0.7 s' in c2k19_fit['stdout']
+
+  def test_legacy_log_has_no_initdata(self, c2k19_fit):
+    c = check(c2k19_fit['d'], 'INITDATA_WALLTIME')
+    assert c['status'] == 'SKIP' and '2018' in c['summary']
+    assert c2k19_fit['d']['initdata_delta_s'] is None
+
+  def test_receiver_time_messages(self, c2k19_fit):
+    d = c2k19_fit['d']
+    nav = d['nav_pvt']
+    # every NAV-PVT epoch: valid date/time, fully resolved, confirmed, 3D fix with gnssFixOK
+    assert nav['n_epochs'] == 580 and nav['n_valid'] == 580 and nav['n_confirmed_date_time'] == 580
+    assert nav['n_gnss_fix_ok'] == 580 and nav['fix_types'] == {'3': 580} and nav['bad_checksums'] == 0
+    assert check(d, 'GNSS_TIME_VALIDITY')['status'] == 'PASS'
+    lp = check(d, 'GNSS_LEAP_SECONDS')
+    assert lp['status'] == 'PASS' and lp['evidence']['receiver_leap_s'] == {'18': 1180} and lp['evidence']['published_leap_s'] == 18
+    rt = check(d, 'GNSS_RAW_TIME')
+    assert rt['status'] == 'PASS'
+    # NAV-PVT (logged just before ubloxd decodes it) within ±40 ms of the fit; RXM-RAWX measurement epochs +52..+82 ms
+    pv, rx = d['receiver_time']['nav-pvt'], d['receiver_time']['rawx']
+    assert pv['n_compared'] == 580 and abs(pv['median_residual_s']) < 0.02 and pv['max_abs_residual_s'] < 0.04
+    assert rx['n_epochs'] == 600 and rx['n_confirmed'] == 600 and 0.05 < rx['median_residual_s'] < 0.1
+    assert rx['max_abs_residual_s'] < chrono.RAW_TIME_TOL_S / 5
+
+  def test_fix_basis_corroborated_by_nav_pvt(self, c2k19_fit):
+    c = check(c2k19_fit['d'], 'GNSS_FIX_BASIS')
+    assert c['status'] == 'INFO'
+    assert c['evidence']['n_judged_fix'] == 579 and c['evidence']['nav_pvt_fix_ok'] == 580
+
+  def test_frames_csv(self, c2k19_fit):
+    rows = c2k19_fit['frames']
+    # the real fcamera.hevc has 1200 frames; legacy EncodeIdx frames take the camera state's end-of-frame time
+    assert len(rows) == 1200 and [int(r['frame_idx']) for r in rows] == list(range(1200))
+    assert {r['time_basis'] for r in rows} == {'camera_eof'} and {r['keyframe'] for r in rows} == {''}
+    assert {r['uncertainty_s'] for r in rows} == {'0.250'}
+    utc = np.array([float(r['utc_s']) for r in rows])
+    dt = np.diff(utc)
+    assert np.median(dt) == pytest.approx(0.05, abs=0.001) and dt.min() > 0.03 and dt.max() < 0.07
+    assert rows[0]['utc_iso'].startswith('2018-08-02T16:14:48.2') and rows[600]['utc_iso'] == '2018-08-02T16:15:18.200Z'
+    assert max(float(r['extrapolated_s']) for r in rows) < 0.2  # the GNSS fit covers the whole video
+    assert 'wrote 1200 frame rows' in c2k19_fit['stdout']
+
+  def test_frames_csv_with_dropped_encode_rows(self, c2k19_fit, tmp_path):
+    # road-camera EncodeIdx rows of 7 frames removed from the real log: those frames are missing, every other frame keeps
+    # the time of its own camera state (times never come from frame index * 1/20 s)
+    gone = {3, 4, 50, 51, 52, 600, 1199}
+
+    def edit(evs):
+      evs[:] = realdata.drop_events(evs, lambda e: e.which() == 'narrowRoadEncodeIdx' and
+                                    str(e.narrowRoadEncodeIdx.type) == 'fullHEVC' and e.narrowRoadEncodeIdx.segmentId in gone)
+    root = edited_c2k19(tmp_path / 'r', edit)
+    out = tmp_path / 'frames.csv'
+    rc, _, _, _ = fit(root, tmp_path, '--frames', out)
+    rows = read_csv(out)
+    assert rc == 0 and len(rows) == 1200 - len(gone)
+    idx = [int(r['frame_idx']) for r in rows]
+    assert not gone & set(idx) and idx == sorted(set(range(1200)) - gone)
+    orig = {r['frame_idx']: r for r in c2k19_fit['frames']}
+    for r in rows:
+      assert r['utc_s'] == orig[r['frame_idx']]['utc_s'] and r['frame_id'] == orig[r['frame_idx']]['frame_id']
+
+  def test_outputs_carry_no_device_identifier(self, c2k19_fit):
+    # the dongle id is in the folder name only; the frames CSV goes through the identifier guard
+    assert C2K19_DONGLE.encode() not in c2k19_fit['frames_raw']
+
+
+class TestFitCiDrives:
+  def test_drive_a(self, ci_fits):
+    a = ci_fits['A']
+    d = a['d']
+    assert a['rc'] == 0
     tb = d['timebase']
-    assert tb['source'] == 'gnss-qcomdiag'
-    assert 'QCOM_LEAP_HARDCODED' in tb['flags']
-    assert tb['uncertainty_s'] == pytest.approx(1.0)
-    assert _checks(d, 'QCOM_LEAP_HARDCODED')
-    assert rc == 0
+    assert tb['source'] == 'gnss-ublox' and tb['pieces'][0]['n_pairs'] == 598 and tb['pieces'][0]['mad_s'] < 0.002
+    # drift -21.5 ppm, determined to ~2 ppm: a real crystal offset, far under the 200 ppm alarm
+    s = check(d, 'SLOPE')
+    assert s['status'] == 'PASS' and -25 < s['evidence']['drift_ppm'] < -18 and s['evidence']['drift_sigma_ppm'] < 3
+    assert d['segments'][0]['utc_start'].startswith('2021-01-05T01:26:2')
+    c = check(d, 'CLOCK_AGREEMENT')
+    assert c['status'] == 'SKIP' and 'no clocks service' in c['summary']
+    assert check(d, 'GNSS_TIME_VALIDITY')['status'] == 'PASS'  # 602 of 602 RXM-RAWX epochs leapSecValid
+    assert check(d, 'GNSS_LEAP_SECONDS')['status'] == 'PASS'
+    rx = d['receiver_time']['rawx']
+    assert rx['n_confirmed'] == rx['n_epochs'] == 602 and 0.06 < rx['median_residual_s'] < 0.08
+    assert 'GNSS_FIX_BASIS' not in [c['check_id'] for c in d['report']['checks']]  # the 2021 receiver logs its flag
 
-  def test_no_fix_refuses(self, tmp_path, capsys):
-    def nofix(segs):
-      for _, g in _gps(segs):
-        g.hasFix = False
-        g.flags = 0
-    root = _write(tmp_path, fx.DriveSpec(), nofix)
-    rc, d = _fit(tmp_path, root)
-    assert rc == chrono.EXIT_NO_TIME
-    assert d is None
-    assert 'refusing to fall back to the device clock' in capsys.readouterr().err
-    rc, d = _fit(tmp_path, root, '--allow-system-clock')
-    assert rc == 1
-    assert d['timebase']['source'] == 'system-clock'
-    assert 'SYSTEM_CLOCK_ONLY' in d['timebase']['flags']
-    assert d['timebase']['uncertainty_s'] == pytest.approx(10.0)
-    assert _checks(d, 'SYSTEM_CLOCK_ONLY')[0]['status'] == 'WARN'
-    # when also refuses without the flag
-    assert chrono.main(['when', root, '--frame', '0:0']) == chrono.EXIT_NO_TIME
+  def test_drive_b_cold_start(self, ci_fits):
+    b = ci_fits['B']
+    d = b['d']
+    assert b['rc'] == 0
+    tb = d['timebase']
+    # only the 157 fixes the receiver flagged are used, over 22 s
+    assert tb['pieces'][0]['n_pairs'] == 157 and tb['pieces'][0]['mono_end_s'] - tb['pieces'][0]['mono_start_s'] < 25
+    # -132 ppm over 22 s is within 3 sigma (~53 ppm) of zero drift beyond the 200 ppm limit: no false alarm
+    s = check(d, 'SLOPE')
+    assert s['status'] == 'PASS' and s['evidence']['drift_ppm'] < -100 and 40 < s['evidence']['drift_sigma_ppm'] < 70
+    # the receiver never confirmed its leap-second count on this drive, but the count it assumed is the IERS value
+    v = check(d, 'GNSS_TIME_VALIDITY')
+    assert v['status'] == 'INFO' and v['evidence']['n_confirmed'] == 0 and v['evidence']['n_epochs'] == 600
+    assert check(d, 'GNSS_LEAP_SECONDS')['evidence']['receiver_leap_s'] == {'18': 600}
+    assert 'GNSS_TIME_UNCONFIRMED' not in tb['flags']
+    # raw epochs within 2 s of the fit are compared (the receiver kept time before its position fix)
+    rx = d['receiver_time']['rawx']
+    assert 200 < rx['n_compared'] < 300 and abs(rx['median_residual_s']) < 0.05 and rx['first_utc'].startswith('2021-01-02T03:09:26')
 
-  def test_clock_step_after_boot_window(self, tmp_path):
-    spec = fx.DriveSpec(n_segments=3, seg_len_s=20.0, imu=False, car_state=False)
+  def test_no_video_index(self, ci_fits):
+    for which in 'AB':
+      assert ci_fits[which]['frames'] == []
+      assert 'no fcamera EncodeIdx' in ci_fits[which]['stderr']
 
-    def step(segs):
-      for evs in segs:
-        for e in evs:
-          if e.which() == 'clocks' and e.logMonoTime / 1e9 >= spec.mono0_s + 30:
-            e.clocks.wallTimeNanos = e.clocks.wallTimeNanos + int(7200e9)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, step))
-    c = _checks(d, 'CLOCK_AGREEMENT')
-    warn = [x for x in c if x['status'] == 'WARN']
-    assert warn and 'SYSTEM_CLOCK_STEP' in warn[0]['summary']
-    assert _checks(d, 'INITDATA_WALLTIME')[0]['status'] == 'PASS'
-    assert rc == 1
 
-  def test_late_clock_step_even_if_corrected(self, tmp_path):
-    # a step back to the right time later than 120 s is still reported
-    spec = fx.DriveSpec(n_segments=3, seg_len_s=50.0, imu=False, car_state=False, camera_odometry=False)
+# ---------------------------------------------------------------- fit: copies edited as a forger or spoofer would
 
-    def step(segs):
-      for evs in segs:
-        for e in evs:
-          if e.which() == 'clocks' and e.logMonoTime / 1e9 < spec.mono0_s + 130:
-            e.clocks.wallTimeNanos = e.clocks.wallTimeNanos + int(30e9)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, step))
-    warn = [x for x in _checks(d, 'CLOCK_AGREEMENT') if x['status'] == 'WARN']
-    assert warn and 'SYSTEM_CLOCK_STEP at mono=230.0' in warn[0]['summary']
-    assert rc == 1
+class TestTamper:
+  def test_decoded_gps_time_moved_by_an_hour(self, tmp_path):
+    # a forger moves the decoded GPS time (both GPS services) but leaves the raw receiver messages
+    root = edited_c2k19(tmp_path / 'r', shift_gps_utc(0, 3_600_000))
+    rc, d, _, _ = fit(root, tmp_path)
+    assert rc == 2
+    rt = check(d, 'GNSS_RAW_TIME')
+    assert rt['status'] == 'FAIL' and rt['evidence']['nav-pvt']['median_residual_s'] == pytest.approx(-3600, abs=0.05)
+    assert check(d, 'GNSS_TIME_JUMP')['status'] == 'PASS'  # the edit is self-consistent ...
+    assert check(d, 'CLOCK_AGREEMENT')['status'] == 'WARN'  # ... but the wall clock and the receiver disagree with it
 
-  def test_early_ntp_correction_is_info(self, tmp_path):
-    spec = fx.DriveSpec(n_segments=3, seg_len_s=20.0, imu=False, car_state=False)
+  def test_rawx_catches_edit_on_ci_drive(self, tmp_path):
+    # drive A has no ubloxRaw: the RXM-RAWX epochs alone reveal a 2 s edit of the decoded time
+    root = edited_ci(tmp_path / 'r', 'A', shift_gps_utc(0, 2000))
+    rc, d, _, _ = fit(root, tmp_path)
+    rt = check(d, 'GNSS_RAW_TIME')
+    assert rc == 2 and rt['status'] == 'FAIL' and rt['evidence']['rawx']['median_residual_s'] == pytest.approx(-2.0 + 0.071, abs=0.02)
 
-    def boot_wrong(segs):
-      for evs in segs:
-        for e in evs:
-          if e.which() == 'clocks' and e.logMonoTime / 1e9 < spec.mono0_s + 15:
-            e.clocks.wallTimeNanos = e.clocks.wallTimeNanos - int(3600e9)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, boot_wrong))
-    st = sorted(x['status'] for x in _checks(d, 'CLOCK_AGREEMENT'))
-    assert st == ['INFO', 'PASS']
-    info = next(x for x in _checks(d, 'CLOCK_AGREEMENT') if x['status'] == 'INFO')
-    assert 'timed/NTP set the clock after boot' in info['summary']
-    assert rc == 0
+  def test_forward_time_step_mid_drive(self, tmp_path):
+    # the decoded GNSS time is edited forward by 5 s half-way through: a break that a suspend could also explain, but the
+    # device wall clock did not move and the raw receiver time disagrees. (An RF spoofer would move the raw receiver time
+    # too; GNSS_RAW_TIME only catches edits of the decoded fixes.)
+    root = edited_c2k19(tmp_path / 'r', shift_gps_utc(30, 5000))
+    rc, d, _, _ = fit(root, tmp_path)
+    assert rc == 2
+    b = check(d, 'TIMEBASE_BREAK')
+    assert b['status'] == 'WARN' and '(step +5.0' in b['summary']
+    assert len(d['timebase']['pieces']) == 2
+    assert any('mirrors the TIMEBASE_BREAK' in c['summary'] for c in d['report']['checks'] if c['check_id'] == 'CLOCK_AGREEMENT')
+    # each piece fits its own side, so no jump within a piece; only the raw receiver time shows which side is wrong
+    assert check(d, 'GNSS_TIME_JUMP')['status'] == 'PASS'
+    assert check(d, 'GNSS_RAW_TIME')['status'] == 'FAIL'
 
-  def test_invalid_clocks_counted(self, tmp_path):
-    spec = fx.DriveSpec(n_segments=3, seg_len_s=20.0, imu=False, car_state=False)
+  def test_backward_time_step_cannot_be_a_suspend(self, tmp_path):
+    root = edited_c2k19(tmp_path / 'r', shift_gps_utc(30, -5000))
+    rc, d, _, _ = fit(root, tmp_path)
+    j = check(d, 'GNSS_TIME_JUMP')
+    assert rc == 2 and j['status'] == 'FAIL' and 'backward' in j['summary']
+    assert j['evidence']['backward_breaks'][0]['jump_s'] == pytest.approx(-5.0, abs=0.05)
 
-    def invalid(segs):
-      for e in segs[1]:
-        if e.which() == 'clocks':
+  def test_edited_tail_too_short_for_the_median(self, tmp_path):
+    # only the last 2 s of decoded fixes moved by +5 s: 20 of 580 NAV-PVT epochs (3%) disagree, so neither the median nor the
+    # 95th percentile shows it; the count of epochs past the tolerance does
+    def edit(evs):
+      t1 = max(e.logMonoTime for e in evs if e.which() == 'gpsLocationExternal')
+      for e, g in realdata.gps_events(evs):
+        if t1 - e.logMonoTime < 2e9:
+          g.unixTimestampMillis = g.unixTimestampMillis + 5000
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    rt = check(d, 'GNSS_RAW_TIME')
+    pv = rt['evidence']['nav-pvt']
+    assert rc == 2 and rt['status'] == 'FAIL' and abs(pv['median_residual_s']) < 0.05 and pv['p95_abs_residual_s'] < chrono.RAW_TIME_TOL_S
+    assert 15 <= pv['n_over_tol'] <= 25
+
+  def test_glitch_not_masked_by_unrelated_break(self, tmp_path):
+    # a 2-fix +5 s glitch at 10 s and an unrelated persistent +3 s step at 35 s: the glitch still FAILs GNSS_TIME_JUMP
+    def edit(evs):
+      shift_gps_utc(10, 5000, n=2)(evs)
+      shift_gps_utc(35, 3000)(evs)
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    assert 'TIMEBASE_BREAK' in d['timebase']['flags'] and len(d['timebase']['pieces']) == 2
+    j = check(d, 'GNSS_TIME_JUMP')
+    assert rc == 2 and j['status'] == 'FAIL' and j['evidence']['n_jumps'] == 2 and '+5.00 s' in j['summary']
+
+  def test_short_time_glitch(self, tmp_path):
+    # two decoded fixes 3 s off (too short for a break): a jump in continuous monotonic time
+    root = edited_c2k19(tmp_path / 'r', shift_gps_utc(30, 3000, n=2))
+    rc, d, _, _ = fit(root, tmp_path)
+    j = check(d, 'GNSS_TIME_JUMP')
+    assert rc == 2 and j['status'] == 'FAIL' and j['evidence']['n_jumps'] == 2
+    assert d['timebase']['pieces'][0]['n_pairs'] == 577  # the two edited fixes are rejected as outliers
+    assert check(d, 'GNSS_RAW_TIME')['status'] == 'PASS'
+
+  def test_implausible_receiver_time_ignored(self, tmp_path):
+    # the first 20 GPS events report the GPS epoch (1980), as a receiver without resolved time does
+    def edit(evs):
+      for _, g in list(realdata.gps_events(evs))[:20]:
+        g.unixTimestampMillis = chrono.GPS_EPOCH_UNIX * 1000
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    c = check(d, 'GNSS_TIME_IMPLAUSIBLE')
+    # 19 of the 20 were u-blox fixes (the timing stream), 1 an Android fix
+    assert rc == 1 and c['status'] == 'WARN' and c['evidence']['n_dropped'] == 19
+    assert d['timebase']['pieces'][0]['n_pairs'] == 579 - 19
+    assert check(d, 'GNSS_TIME_JUMP')['status'] == 'PASS' and check(d, 'GNSS_RAW_TIME')['status'] == 'PASS'
+
+  def test_wall_clock_set_during_drive(self, tmp_path):
+    def edit(evs):
+      cl = [e for e in evs if e.which() == 'clocks']
+      for e in cl:
+        if e.logMonoTime - cl[0].logMonoTime >= 40e9:
+          e.clocks.wallTimeNanos = e.clocks.wallTimeNanos + 30_000_000_000
+    rc, d, so, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    c = check(d, 'CLOCK_AGREEMENT')
+    assert rc == 1 and c['status'] == 'WARN' and 'SYSTEM_CLOCK_STEP' in c['summary'] and '+30.0 s' in c['summary']
+    assert 'system clock stepped during the drive' in so
+    assert check(d, 'GNSS_RAW_TIME')['status'] == 'PASS'  # GNSS itself is untouched
+
+  def test_wall_clock_wrong_for_a_while_then_corrected(self, tmp_path):
+    # wall clock +30 s from 20 s to 40 s into the segment, then set back: the step back looks like an NTP correction,
+    # but the step away from GNSS time while it was right is still a WARN
+    def edit(evs):
+      cl = [e for e in evs if e.which() == 'clocks']
+      for e in cl:
+        if 20e9 <= e.logMonoTime - cl[0].logMonoTime < 40e9:
+          e.clocks.wallTimeNanos = e.clocks.wallTimeNanos + 30_000_000_000
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    cs = [c for c in d['report']['checks'] if c['check_id'] == 'CLOCK_AGREEMENT']
+    assert rc == 1 and sorted(c['status'] for c in cs) == ['INFO', 'WARN']
+    assert any('SYSTEM_CLOCK_STEP' in c['summary'] and '(+30.0 s)' in c['summary'] for c in cs)
+
+  def test_invalid_clock_samples_counted(self, tmp_path):
+    # 10 of the 60 real clocks samples marked invalid: counted and excluded, the rest still agree
+    def edit(evs):
+      cl = [e for e in evs if e.which() == 'clocks']
+      for e in cl:
+        if 20e9 <= e.logMonoTime - cl[0].logMonoTime < 30e9:
           e.valid = False
-    _, d = _fit(tmp_path, _write(tmp_path, spec, invalid))
-    assert d['clock_comparison']['invalid_count'] == 2
-    assert 'marked invalid' in _checks(d, 'CLOCK_AGREEMENT')[0]['summary']
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    c = check(d, 'CLOCK_AGREEMENT')
+    assert d['clock_comparison']['invalid_count'] == 10 and d['clock_comparison']['n'] == 60
+    assert c['status'] == 'PASS' and '10 clocks samples marked invalid' in c['summary'] and rc == 0
 
-  def test_initdata_only_offset(self, tmp_path):
-    def init_off(segs):
-      for evs in segs:
-        for e in evs:
-          if e.which() == 'initData':
-            e.initData.wallTimeNanos = e.initData.wallTimeNanos + int(7200e9)
-    rc, d = _fit(tmp_path, _write(tmp_path, fx.DriveSpec(), init_off))
-    ic = _checks(d, 'INITDATA_WALLTIME')[0]
-    assert ic['status'] == 'WARN'
-    assert 'repeated in every segment' in ic['caveat']
-    assert d['initdata_delta_s'] == pytest.approx(7200.1, abs=0.05)
-    assert _checks(d, 'CLOCK_AGREEMENT')[0]['status'] == 'PASS'
-    assert rc == 1
+  def test_clock_corrected_after_boot_is_info(self, tmp_path):
+    # wall clock 100 s wrong for the first 10 s, then set (as timed/NTP does after boot): judged on the corrected samples
+    def edit(evs):
+      cl = [e for e in evs if e.which() == 'clocks']
+      for e in cl:
+        if e.logMonoTime - cl[0].logMonoTime < 10e9:
+          e.clocks.wallTimeNanos = e.clocks.wallTimeNanos - 100_000_000_000
+    rc, d, so, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path)
+    assert rc == 0 and statuses(d, 'CLOCK_AGREEMENT') == ['INFO', 'PASS']
+    assert 'system clock agreed within 0.7 s' in so
 
-  def test_gnss_time_step_reported(self, tmp_path):
-    spec = fx.DriveSpec()
+  def test_decoded_gps_removed(self, tmp_path):
+    root = edited_c2k19(tmp_path / 'r', lambda evs: evs.__setitem__(
+      slice(None), realdata.drop_events(evs, lambda e: e.which() in ('gpsLocationExternal', 'gpsLocation'))))
+    rc, d, _, se = fit(root, tmp_path)
+    assert rc == chrono.EXIT_NO_TIME and d is None and 'refusing to fall back' in se
+    rc, d, _, _ = fit(root, tmp_path, '--allow-system-clock')
+    assert rc == 1 and d['timebase']['source'] == 'system-clock' and d['timebase']['uncertainty_s'] == 10.0
+    assert check(d, 'SYSTEM_CLOCK_ONLY')['status'] == 'WARN'
+    # the receiver's raw messages remain and expose both the removal and the wall clock's real 0.66 s lag
+    rt = check(d, 'GNSS_RAW_TIME')
+    assert rt['status'] == 'WARN' and 'wall clock differs from the receiver UTC by -0.66 s' in rt['summary']
+    # the wall clock is the timebase here, so comparing it with itself proves nothing
+    assert check(d, 'CLOCK_AGREEMENT')['status'] == 'SKIP'
 
-    def jump(segs):
-      for e, g in _gps(segs):
-        if e.logMonoTime / 1e9 >= spec.mono0_s + 12:
-          g.unixTimestampMillis = g.unixTimestampMillis + 5000
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, jump))
-    flags = d['timebase']['flags']
-    jumps = _checks(d, 'GNSS_TIME_JUMP')
-    assert 'TIMEBASE_BREAK' in flags or jumps[0]['status'] == 'FAIL'
-    assert _checks(d, 'TIMEBASE_BREAK')[0]['status'] == 'WARN'
-    assert 'suspend' in _checks(d, 'TIMEBASE_BREAK')[0]['caveat']
-    assert rc >= 1
+  def test_decoded_gps_removed_and_wall_clock_set(self, tmp_path):
+    # the forger also sets the wall clock 1 h ahead: the receiver's raw time contradicts the system-clock timebase
+    def edit(evs):
+      evs[:] = realdata.drop_events(evs, lambda e: e.which() in ('gpsLocationExternal', 'gpsLocation'))
+      for e in evs:
+        if e.which() == 'clocks':
+          e.clocks.wallTimeNanos = e.clocks.wallTimeNanos + 3_600_000_000_000
+    rc, d, _, _ = fit(edited_c2k19(tmp_path / 'r', edit), tmp_path, '--allow-system-clock')
+    rt = check(d, 'GNSS_RAW_TIME')
+    # +3600 s set, minus the real clock's 0.66 s lag
+    assert rc == 2 and rt['status'] == 'FAIL' and 'by +3599.34 s' in rt['summary']
 
-  def test_short_gnss_glitch_fails(self, tmp_path):
-    spec = fx.DriveSpec()
+  def test_no_fix_refuses(self, tmp_path, ci_route_b):
+    # drive B cut before its receiver's first fix: GPS messages exist but none is a fix, and there are no clocks
+    p = ci_route_b / B_DIR / 'rlog.zst'
+    evs = realdata.load_events(p)
+    first = next(e.logMonoTime for e in evs if e.which() == 'gpsLocationExternal' and e.gpsLocationExternal.hasFix)
+    realdata.write_events(p, realdata.drop_events(evs, lambda e: e.logMonoTime >= first))
+    for extra in ((), ('--allow-system-clock',)):
+      rc, d, _, se = fit(ci_route_b, tmp_path, *extra)
+      assert rc == chrono.EXIT_NO_TIME and d is None and 'no usable GNSS time' in se
 
-    def glitch(segs):
-      for e, g in _gps(segs):
-        t = e.logMonoTime / 1e9 - spec.mono0_s
-        if 12.0 <= t < 12.2:  # two fixes: too short to be a timebase break
-          g.unixTimestampMillis = g.unixTimestampMillis + 5000
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, glitch))
-    assert 'TIMEBASE_BREAK' not in d['timebase']['flags']
-    j = _checks(d, 'GNSS_TIME_JUMP')[0]
-    assert j['status'] == 'FAIL'
-    assert 'spoofing or a receiver reset' in j['summary']
+  def test_leap_second_mismatch(self, tmp_path):
+    # receiver messages claiming GPS-UTC 17 s (the pre-2017 value) without confirmation, as a stale or spoofed receiver
+    def edit(evs):
+      for e in evs:
+        if e.which() == 'ubloxGnss' and e.ubloxGnss.which() == 'measurementReport':
+          e.ubloxGnss.measurementReport.leapSeconds = 17
+          e.ubloxGnss.measurementReport.receiverStatus.leapSecValid = False
+    rc, d, _, _ = fit(edited_ci(tmp_path / 'r', 'A', edit), tmp_path)
+    lp = check(d, 'GNSS_LEAP_SECONDS')
+    assert lp['status'] == 'WARN' and lp['evidence']['receiver_leap_s'] == {'17': 602} and lp['evidence']['published_leap_s'] == 18
+    assert check(d, 'GNSS_TIME_VALIDITY')['status'] == 'WARN' and 'GNSS_TIME_UNCONFIRMED' in d['timebase']['flags']
+    # its UTC is then a whole second off the decoded fixes
+    assert check(d, 'GNSS_RAW_TIME')['evidence']['rawx']['median_residual_s'] == pytest.approx(1.071, abs=0.02)
     assert rc == 2
 
-  def test_frames_csv_with_dropped_encode_rows(self, tmp_path):
-    spec = fx.DriveSpec()
-    dropped = set()
-
-    def drop(segs):
-      def pred(e):
-        if e.which() == 'narrowRoadEncodeIdx' and e.narrowRoadEncodeIdx.segmentId in (3, 4, 50, 51, 52, 120, 199):
-          dropped.add(int(e.narrowRoadEncodeIdx.segmentId))
-          return True
-        return False
-      fx.drop_events(segs, 0, pred)
-    fr = str(tmp_path / 'frames.csv')
-    _fit(tmp_path, _write(tmp_path, spec), '--frames', fr)
-    assert len(_read_csv(fr)) == 400
-    fr2 = str(tmp_path / 'frames2.csv')
-    _fit(tmp_path, _write(tmp_path, spec, drop, name='dropped'), '--frames', fr2)
-    rows = _read_csv(fr2)
-    assert len(dropped) == 7 and len(rows) == 393
-    r = next(r for r in rows if r['seg_num'] == '1' and r['frame_idx'] == '0')
-    assert float(r['utc_s']) == pytest.approx(spec.utc(spec.mono0_s + spec.seg_len_s) - spec.gps_latency_s, abs=0.005)
-    assert not [x for x in rows if x['seg_num'] == '0' and int(x['frame_idx']) in dropped]
-
-  def test_frames_csv_has_no_identifiers(self, tmp_path):
-    spec = fx.DriveSpec()
-    fr = str(tmp_path / 'frames.csv')
-    _fit(tmp_path, _write(tmp_path, spec), '--frames', fr)
-    data = open(fr).read()
-    assert spec.dongle_id not in data and spec.vin not in data
+  def test_truncated_log(self, tmp_path, c2k19_route):
+    realdata.truncate_file(c2k19_route / C2K19_DIR / 'rlog.bz2', 0.5)
+    rc, d, _, _ = fit(c2k19_route, tmp_path)
+    assert rc == 1 and check(d, 'LOG_TRUNCATED')['status'] == 'WARN'
+    assert d['report']['inputs'][0]['truncated'] is True
+    # the readable first half still fits on its own fixes and raw epochs, which agree
+    assert 250 < d['timebase']['pieces'][0]['n_pairs'] < 300 and check(d, 'GNSS_RAW_TIME')['status'] == 'PASS'
 
 
-# ---------------------------------------------------------------- UBX
+# ---------------------------------------------------------------- receiver message parsing on real bytes
 
-def _nav_pvt(valid: int, t_acc: int = 25, flags2: int = 0xE0) -> bytes:
-  p = bytearray(chrono.NAV_PVT_LEN)
-  struct.pack_into('<IHBBBBBBIiBBBB', p, 0, 123456, 2026, 5, 28, 20, 26, 40, valid, t_acc, 0, 3, 1, flags2, 12)
-  return bytes(p)
+@pytest.fixture(scope='module')
+def c2k19_ubx(real_files):
+  rr = logio.read_log(str(real_files('c2k19/rlog')))
+  return [(mono, bytes(inner)) for mono, w, inner in logio.iter_timed(rr.events) if w == 'ubloxRaw']
 
 
 class TestUbx:
-  def test_checksum_and_framer(self):
-    m1 = chrono.ubx_pack(0x01, 0x07, _nav_pvt(0x07))
-    m2 = chrono.ubx_pack(0x0A, 0x09, b'\x00' * 60)
-    stream = b'\x00\x01garbage\xb5' + m1 + m2
+  def test_framer_on_real_stream(self, c2k19_ubx):
     fr = chrono.UbxFramer()
-    out = []
-    for i in range(0, len(stream), 7):  # many small, arbitrary splits
-      out += fr.feed(stream[i:i + 7])
-    assert [(c, i) for c, i, _ in out] == [(0x01, 0x07), (0x0A, 0x09)]
-    assert out[0][2] == _nav_pvt(0x07)
-    assert fr.bad_checksum == 0
+    ids = {}
+    for _, b in c2k19_ubx:
+      for cls, mid, _ in fr.feed(b):
+        ids[(cls, mid)] = ids.get((cls, mid), 0) + 1
+    # NAV-PVT, RXM-RAWX and RXM-SFRBX as the 2018 ubloxd configured them, no corruption
+    assert ids == {(0x01, 0x07): 580, (0x02, 0x15): 600, (0x02, 0x13): 175}
+    assert fr.bad_checksum == 0 and fr.skipped_bytes == 0
 
-  def test_bad_checksum_skipped(self):
-    m = bytearray(chrono.ubx_pack(0x01, 0x07, _nav_pvt(0x07)))
-    m[20] ^= 0xFF
-    good = chrono.ubx_pack(0x01, 0x07, _nav_pvt(0x00))
+  def test_framer_independent_of_chunking(self, c2k19_ubx):
+    stream = b''.join(b for _, b in c2k19_ubx[:200])
+    whole = chrono.UbxFramer().feed(stream)
     fr = chrono.UbxFramer()
-    out = fr.feed(bytes(m) + good)
-    assert len(out) == 1 and fr.bad_checksum == 1
-    ep = chrono.decode_nav_pvt(out[0][2])
-    assert ep.valid == 0 and ep.t_acc_ns == 25 and ep.utc == '2026-05-28T20:26:40Z'
+    pieces = []
+    for i in range(0, len(stream), 7):
+      pieces += fr.feed(stream[i:i + 7])
+    assert pieces == whole and len(whole) > 150
 
-  def test_nav_pvt_validity_in_route(self, tmp_path):
-    spec = fx.DriveSpec()
-    m_ok = chrono.ubx_pack(0x01, 0x07, _nav_pvt(0x07, t_acc=20))
-    m_bad = chrono.ubx_pack(0x01, 0x07, _nav_pvt(0x00, t_acc=40))
-    blob = m_ok + m_bad
-    cut = len(m_ok) + 30  # the second message is split across two events
+  def test_corrupted_byte_skips_one_message(self, c2k19_ubx):
+    stream = bytearray(b''.join(b for _, b in c2k19_ubx[:200]))
+    whole = chrono.UbxFramer().feed(bytes(stream))
+    i = stream.find(chrono.UBX_SYNC + bytes(chrono.NAV_PVT))
+    stream[i + 30] ^= 0xFF  # inside the first NAV-PVT payload
+    fr = chrono.UbxFramer()
+    got = fr.feed(bytes(stream))
+    assert fr.bad_checksum >= 1 and len(got) == len(whole) - 1
 
-    def add_raw(segs):
-      for k, part in enumerate((blob[:cut], blob[cut:])):
-        e = log.Event.new_message()
-        e.logMonoTime = int((spec.mono0_s + 1 + k * 0.05) * 1e9)
-        e.valid = True
-        e.ubloxRaw = part
-        _insert(segs[0], e)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, add_raw))
-    nav = d['nav_pvt']
-    assert nav['n_epochs'] == 2 and nav['n_valid'] == 1
-    assert nav['valid_fraction'] == pytest.approx(0.5)
-    assert nav['median_t_acc_ns'] == pytest.approx(30)
-    c = _checks(d, 'GNSS_TIME_VALIDITY')[0]
-    assert c['status'] == 'WARN' and 'GNSS_TIME_UNCONFIRMED' in c['summary']
-    assert 'GNSS_TIME_UNCONFIRMED' in d['timebase']['flags']
-    assert rc == 1
+  def test_nav_pvt_decode(self, c2k19_ubx):
+    fr = chrono.UbxFramer()
+    pvt = next(p for _, b in c2k19_ubx for c, m, p in fr.feed(b) if (c, m) == chrono.NAV_PVT)
+    ep = chrono.decode_nav_pvt(pvt)
+    assert ep.utc == '2018-08-02T16:14:48Z' and ep.valid & 0x07 == 0x07 and ep.fix_type == 3 and ep.flags & 1
+    assert ep.itow_ms == 404106300 and ep.utc_s == pytest.approx(1533226488.2996, abs=1e-4)
+    # GPS time of week 404106.3 s = Thursday 16:15:06.3 GPS = 16:14:48.3 UTC + 18 s
+    assert chrono._nav_pvt_leap(ep) == 18
+    assert chrono.decode_nav_pvt(pvt[:20]) is None
+
+  def test_published_leap_seconds(self):
+    # IERS Bulletin C: GPS-UTC became 17 s on 2015-07-01 and 18 s on 2017-01-01 (leap second at 2016-12-31T23:59:60)
+    def p(s):
+      return chrono.published_leap_s(timebase.parse_iso_utc(s))
+    assert p('2016-12-31T23:59:59Z') == 17 and p('2017-01-01T00:00:00Z') == 18 and p('2015-06-30T12:00:00Z') == 16
+    assert p('2021-01-05T01:26:25Z') == 18 and p('2008-06-01T00:00:00Z') is None and p('2027-01-01T00:00:00Z') is None
 
 
 # ---------------------------------------------------------------- when
 
-@pytest.fixture(scope='module')
-def route(tmp_path_factory):
-  tmp = tmp_path_factory.mktemp('when')
-  spec = fx.DriveSpec(bookmarks_s=(3.0, 12.5))
-  root = str(tmp / 'r')
-  fx.write_route(root, spec)
-  tbp = str(tmp / 'tb.json')
-  chrono.main(['fit', root, '-o', tbp])
-  return root, spec, tbp
-
-
 class TestWhen:
-  def _line(self, capsys):
-    return capsys.readouterr().out.strip()
+  def test_frame_matches_frames_csv(self, c2k19_fit):
+    rc, so, se = run(['when', c2k19_fit['root'], '--frame', '40:600'])
+    assert rc == 0 and so.strip() == '2018-08-02T16:15:18.200Z ± 0.25 s (gnss-ublox, 579 pairs)'
+    assert 'frameId 48594' in se and 'camera_eof' in se
+    row = c2k19_fit['frames'][600]
+    assert so.startswith(row['utc_iso'])
 
-  def test_frame(self, route, capsys):
-    root, spec, _ = route
-    assert chrono.main(['when', root, '--frame', '1:0']) == 0
-    line = self._line(capsys)
-    iso, rest = line.split(' ± ')
-    assert timebase.parse_iso_utc(iso) == pytest.approx(spec.utc(110.0) - 0.1, abs=0.005)
-    assert rest.startswith('0.20 s (gnss-ublox, 200 pairs)')
+  def test_saved_timebase_gives_the_same_answer(self, c2k19_fit):
+    rc, so, _ = run(['when', c2k19_fit['root'], '--frame', '40:600', '--timebase', c2k19_fit['tb_path']])
+    assert rc == 0 and so.startswith('2018-08-02T16:15:18.200Z')
 
-  def test_bookmark_with_timebase(self, route, capsys):
-    root, spec, tbp = route
-    assert chrono.main(['when', root, '--bookmark', '1', '--timebase', tbp]) == 0
-    iso = self._line(capsys).split(' ± ')[0]
-    assert timebase.parse_iso_utc(iso) == pytest.approx(spec.utc(spec.mono0_s + 12.5) - 0.1, abs=0.005)
+  def test_mono(self, c2k19_fit):
+    row = c2k19_fit['frames'][0]
+    rc, so, _ = run(['when', c2k19_fit['root'], '--mono', row['mono_sof_s']])
+    assert rc == 0 and so.startswith(row['utc_iso']) and '± 0.20 s' in so
 
-  def test_mono(self, route, capsys):
-    root, spec, tbp = route
-    assert chrono.main(['when', root, '--mono', '105.0', '--timebase', tbp]) == 0
-    iso = self._line(capsys).split(' ± ')[0]
-    assert timebase.parse_iso_utc(iso) == pytest.approx(spec.utc(105.0) - 0.1, abs=0.005)
+  def test_cabin_camera_on_legacy_log(self, c2k19_fit):
+    # 2018 logs index the driver camera in the same EncodeIdx service (frontDEPRECATED, 627 frames, no camera state)
+    rc, so, se = run(['when', c2k19_fit['root'], '--frame', '40:10', '--camera', 'dcamera'])
+    assert rc == 0 and so.startswith('2018-08-02T16:14:49.') and '± 0.31 s' in so and 'time from log' in se
 
-  def test_not_found(self, route):
-    root, _, tbp = route
-    assert chrono.main(['when', root, '--frame', '1:999']) == 2
-    assert chrono.main(['when', root, '--frame', '7:0', '--timebase', tbp]) == 2
-    assert chrono.main(['when', root, '--bookmark', '5', '--timebase', tbp]) == 2
-    assert chrono.main(['when', root, '--mono', '100000', '--timebase', tbp]) == 2
+  def test_extrapolation_noted(self, ci_fits):
+    # drive B's first GPS message comes ~44 s before the receiver's first flagged fix: its time is extrapolated
+    first = min(e.logMonoTime for e in realdata.ci_events('B', ('ubloxd',)) if e.which() == 'gpsLocationExternal') / 1e9
+    p0 = ci_fits['B']['d']['timebase']['pieces'][0]['mono_start_s']
+    assert 30 < p0 - first < 60
+    rc, so, se = run(['when', ci_fits['B']['root'], '--mono', f'{first:.3f}'])
+    assert rc == 0 and so.startswith('2021-01-02T03:09:')
+    assert f'extrapolated {p0 - first:.1f} s' in se
+
+  @pytest.mark.parametrize('args, msg', [
+    (['--frame', '40:5000'], 'not found'),
+    (['--frame', '39:0'], 'not found'),
+    (['--bookmark', '0'], '0 bookmarks in route'),
+    (['--mono', '1000'], 'outside the timebase'),
+  ])
+  def test_not_found(self, c2k19_fit, args, msg):
+    rc, _, se = run(['when', c2k19_fit['root'], *args])
+    assert rc == 2 and msg in se
+
+  def test_foreign_timebase_warns(self, c2k19_fit, ci_fits):
+    # drive A's timebase applied to the 2018 segment: warned, and the frame is outside it
+    rc, _, se = run(['when', c2k19_fit['root'], '--frame', '40:600', '--timebase', ci_fits['A']['tb_path']])
+    assert 'fitted on different log files' in se and rc == 2
+
+  def test_bad_timebase_file(self, c2k19_fit, tmp_path):
+    p = tmp_path / 'tb.json'
+    p.write_text(json.dumps({'report': {}}))
+    rc, _, se = run(['when', c2k19_fit['root'], '--frame', '40:1', '--timebase', p])
+    assert rc == 2 and 'not a chrono timebase.json' in se
+    p.write_text('not json')
+    assert run(['when', c2k19_fit['root'], '--frame', '40:1', '--timebase', p])[0] == 2
 
 
 # ---------------------------------------------------------------- sun
 
 class TestSun:
-  def test_spa_reference(self, tmp_path, capsys):
-    # NREL SPA (Reda & Andreas 2004) example: 2003-10-17 12:30:30 MST, Golden CO: azimuth 194.34024, zenith 50.11162
-    out = str(tmp_path / 'sun.json')
-    rc = chrono.main(['sun', '--lat', '39.742476', '--lon', '-105.1786', '--utc', '2003-10-17T19:30:30Z', '--json', out])
+  def test_nrel_spa_reference(self, tmp_path):
+    out = tmp_path / 'sun.json'
+    rc, so, _ = run(['sun', '--lat', SPA_LAT, '--lon', SPA_LON, '--utc', SPA_UTC, '--json', out])
+    d = json.loads(out.read_text())
+    assert rc == 0 and d['sun_az_deg'] == pytest.approx(SPA_AZ, abs=0.01) and d['sun_el_deg'] == pytest.approx(SPA_EL, abs=0.01)
+    assert d['shadow_az_deg'] == pytest.approx(SPA_AZ - 180, abs=0.01) and d['day_phase'] == 'day'
+    assert 'sun azimuth 194.34' in so
+
+  @needs_ffprobe
+  def test_real_frame(self, c2k19_fit, tmp_path, c2k19_drive):
+    out = tmp_path / 'sun.json'
+    rc, so, _ = run(['sun', c2k19_fit['root'], '--frame', '40:600', '--json', out])
+    d = json.loads(out.read_text())
     assert rc == 0
-    d = json.load(open(out))
-    assert d['sun_az_deg'] == pytest.approx(194.34024, abs=0.02)
-    assert d['sun_el_deg'] == pytest.approx(90 - 50.11162, abs=0.02)
-    assert d['day_phase'] == 'day'
-    assert d['shadow_az_deg'] == pytest.approx(14.34, abs=0.02)
-    assert d['shadow_length_ratio'] == pytest.approx(1 / np.tan(np.radians(39.888)), abs=0.002)
-    assert d['limitations'] == chrono.LIMITATIONS
-    assert 'shadow azimuth 14.3' in capsys.readouterr().out
+    # the frame's UTC and the interpolated real u-blox position (accuracy 0.29 m)
+    assert d['utc'] == '2018-08-02T16:15:18.200Z' and d['time_uncertainty_s'] == pytest.approx(0.25)
+    assert d['frame']['time_basis'] == 'camera_eof'
+    near = min(c2k19_drive.gps, key=lambda f: abs(f.mono_s - d['frame']['mono_sof_s']))
+    assert abs(d['lat'] - near.lat) < 2e-5 and abs(d['lon'] - near.lon) < 2e-5 and d['position_h_acc_m'] < 1
+    # sun geometry against the Astronomical Almanac low-precision formulas (0.01 deg)
+    az, el = almanac_sun(d['utc_s'], d['lat'], d['lon'])
+    assert d['sun_az_deg'] == pytest.approx(az, abs=0.02) and d['sun_el_deg'] == pytest.approx(el, abs=0.02)
+    assert 93 < d['sun_az_deg'] < 94 and 34 < d['sun_el_deg'] < 34.2  # 09:15 PDT, morning sun in the east
+    # heading north (course 2 deg), so the sun is ~91 deg right of the 65 deg-wide EON camera: out of view, shadows left
+    cam = d['camera']
+    assert cam['model']['width'] == 1164 and cam['model']['hfov_deg'] == pytest.approx(65.2, abs=0.1) and not cam['calibrated']
+    assert d['in_view'] is False and d['shadow_side'] == 'left' and abs(d['rel_az_deg'] - 91.4) < 1
+    assert 'overcast' in d['shadow_note'] and 'not in view' in so
 
-  def test_needs_inputs(self):
-    assert chrono.main(['sun', '--lat', '34']) == 2
+  def test_real_frame_without_video(self, c2k19_route, tmp_path):
+    # without the video file nothing identifies the 2018 camera: in-view is unknown rather than guessed
+    (c2k19_route / C2K19_DIR / 'fcamera.hevc').unlink()
+    out = tmp_path / 'sun.json'
+    rc, so, _ = run(['sun', c2k19_route, '--frame', '40:600', '--json', out])
+    d = json.loads(out.read_text())
+    assert rc == 0 and d['in_view'] is None and d['camera']['model'] is None and 'no camera intrinsics' in d['camera']['model_error']
+    assert 'in view unknown' in so
 
-  def _route_at(self, tmp_path, utc0, heading, lat=34.0, lon=-118.0):
-    spec = fx.DriveSpec(utc0_s=utc0, heading_deg=heading, lat0=lat, lon0=lon, imu=False, car_state=False)
-    return _write(tmp_path, spec), spec
+  def test_below_horizon(self, c2k19_fit, tmp_path):
+    # the real frame's position 10 h 15 min earlier (23:00 PDT the evening before): geometric elevation matches the
+    # Astronomical Almanac formulas; no shadow claim
+    real = tmp_path / 'real.json'
+    run(['sun', c2k19_fit['root'], '--frame', '40:600', '--json', real])
+    r = json.loads(real.read_text())
+    out = tmp_path / 'night.json'
+    rc, so, _ = run(['sun', '--lat', r['lat'], '--lon', r['lon'], '--utc', '2018-08-02T06:00:00Z', '--json', out])
+    d = json.loads(out.read_text())
+    _, el = almanac_sun(timebase.parse_iso_utc('2018-08-02T06:00:00Z'), r['lat'], r['lon'], refract=False)
+    assert el < -10 and d['sun_el_deg'] == pytest.approx(el, abs=0.05)
+    assert rc == 0 and d['day_phase'] == 'night' and d['shadow_length_ratio'] is None and 'no usable direct-sun shadows' in so
 
-  def test_noon_heading_east(self, tmp_path, capsys):
-    noon = _solar_noon('2026-12-18', 34.0, -118.0)
-    root, spec = self._route_at(tmp_path, noon - 10.0, 90.0)
-    out = str(tmp_path / 'sun.json')
-    assert chrono.main(['sun', root, '--frame', '1:0', '--json', out]) == 0
-    d = json.load(open(out))
-    assert d['sun_az_deg'] == pytest.approx(180, abs=1.0)
-    assert d['rel_az_deg'] == pytest.approx(90 + np.degrees(spec.calib_yaw_rad), abs=2.0)
-    assert d['in_view'] is False and d['sun_pixel'] is None
-    assert d['shadow_side'] == 'left'
-    assert d['camera']['calibrated'] is True
-    assert d['camera']['azimuth_deg'] == pytest.approx(90 - np.degrees(spec.calib_yaw_rad), abs=1.0)
-    assert d['time_uncertainty_s'] == pytest.approx(0.2)
-    assert d['rel_az_sigma_deg'] >= d['camera']['azimuth_sigma_deg']
-    for k in ('sun_az_spread_deg', 'sun_el_spread_deg', 'course_deg', 'course_sigma_deg', 'calibration', 'frame', 'timebase', 'inputs'):
-      assert k in d
-    assert 'shadows of vertical objects point to' in capsys.readouterr().out
+  @pytest.mark.parametrize('argv', [
+    ['sun'],
+    ['sun', '--lat', '91', '--lon', '0', '--utc', '2020-01-01T00:00:00Z'],
+    ['sun', '--lat', '0', '--lon', '0', '--utc', '2020-01-01T00:00:00Z', '--utc-uncertainty', 'nan'],
+    ['sun', '--lat', '0', '--lon', '0', '--utc', 'yesterday'],
+  ])
+  def test_invalid_inputs(self, argv):
+    assert run(argv)[0] == 2
 
-  def test_low_sun_ahead_is_in_view(self, tmp_path):
-    day0 = timebase.parse_iso_utc('2026-12-18T00:00:00Z')
-    ts = np.arange(day0, day0 + 86400, 30.0)
-    az, el = solar.sun_position(ts, 34.0, -118.0)
-    k = int(np.argmin(np.abs(el - 3.0) + (az > 180) * 1000))  # morning, sun 3 deg up
-    root, _ = self._route_at(tmp_path, float(ts[k]) - 10.0, float(az[k]))
-    out = str(tmp_path / 'sun.json')
-    assert chrono.main(['sun', root, '--frame', '1:0', '--json', out]) == 0
-    d = json.load(open(out))
-    assert d['in_view'] is True
-    u, v = d['sun_pixel']
-    m = d['camera']['model']
-    assert u > m['width'] / 2  # calib yaw turns the camera left, so the sun sits right of centre
-    assert v < m['height'] / 2  # above the horizon
-    assert d['shadow_side'] == 'toward the camera'
+  def test_route_needs_frame(self, c2k19_fit):
+    rc, _, se = run(['sun', c2k19_fit['root']])
+    assert rc == 2 and '--frame' in se
 
-  def test_shadow_side(self):
-    assert chrono.shadow_side(10, 0) == 'away from the camera'
-    assert chrono.shadow_side(180, 0) == 'toward the camera'
-    assert chrono.shadow_side(90, 0) == 'right'
-    assert chrono.shadow_side(270, 0) == 'left'
-    assert chrono.shadow_side(5, 300) == 'right'
+  def test_shadow_side(self, c2k19_fit, tmp_path):
+    # the real frame: shadows at ~273 deg while the camera points ~2 deg (north) fall to the left; the other sides follow by turning
+    # the same real camera azimuth
+    out = tmp_path / 'sun.json'
+    run(['sun', c2k19_fit['root'], '--frame', '40:600', '--json', out])
+    d = json.loads(out.read_text())
+    sh, hd = d['shadow_az_deg'], d['camera']['azimuth_deg']
+    assert chrono.shadow_side(sh, hd) == 'left'
+    assert chrono.shadow_side(hd, hd) == 'away from the camera' and chrono.shadow_side(hd + 180, hd) == 'toward the camera'
+    assert chrono.shadow_side(hd + 90, hd) == 'right' and chrono.shadow_side(hd - 90, hd) == 'left'
+
+  def test_camera_offsets_on_axis_and_off_axis(self):
+    # on the optical axis a pitch simply adds to elevation; off axis the row is tan(el)/cos(az) (exact pinhole)
+    assert chrono.camera_offsets(0, 10, 2) == pytest.approx((0, 12))
+    x, y = chrono.camera_offsets(30, 10, 0)
+    assert x == pytest.approx(30) and y == pytest.approx(math.degrees(math.atan(math.tan(math.radians(10)) / math.cos(math.radians(30)))))
+    assert chrono.camera_offsets(120, 0, 0) is None
 
 
 # ---------------------------------------------------------------- shadow-solve
 
 class TestShadowSolve:
-  def test_window_contains_truth(self, tmp_path, capsys):
-    lat, lon = 48.8584, 2.2945
-    t = timebase.parse_iso_utc('2026-06-21T15:00:00Z')
-    saz, _ = solar.shadow(*solar.sun_position(t, lat, lon))
-    out = str(tmp_path / 'ss.json')
-    rc = chrono.main(['shadow-solve', '--lat', str(lat), '--lon', str(lon), '--date', '2026-06-21', '--shadow-az', f'{saz:.4f}',
-                      '--tol', '3', '--json', out])
-    assert rc == 0
-    d = json.load(open(out))
-    assert any(w['start_s'] <= t <= w['end_s'] for w in d['windows'])
-    assert len(d['notes']) == 2
-    text = capsys.readouterr().out
-    assert 'morning and afternoon' in text and 'sloped ground' in text
+  def test_nrel_spa_reference(self, tmp_path):
+    out = tmp_path / 's.json'
+    rc, _, _ = run(['shadow-solve', '--lat', SPA_LAT, '--lon', SPA_LON, '--date', '2003-10-17', '--shadow-az', SPA_AZ - 180,
+                    '--tol', '1', '--json', out])
+    d = json.loads(out.read_text())
+    t = timebase.parse_iso_utc(SPA_UTC)
+    assert rc == 0 and len(d['windows']) == 1
+    w = d['windows'][0]
+    assert w['start_s'] <= t <= w['end_s'] and w['end_s'] - w['start_s'] < 3600
+    assert w['mid_sun_el_deg'] == pytest.approx(SPA_EL, abs=1.0)
 
-  def test_no_window(self, capsys):
-    # shadows never point south at 60N in June: that would need the sun in the north, above the horizon
-    rc = chrono.main(['shadow-solve', '--lat', '60', '--lon', '10', '--date', '2026-06-21', '--shadow-az', '180', '--tol', '3'])
-    assert rc == 1
-    assert 'no window' in capsys.readouterr().out
+  def test_real_frame_shadow_recovers_its_time(self, c2k19_fit, tmp_path):
+    # the shadow direction at the real frame (273.4 deg) recovers the frame's UTC; one morning window
+    sun = tmp_path / 'sun.json'
+    run(['sun', c2k19_fit['root'], '--frame', '40:600', '--json', sun])
+    d = json.loads(sun.read_text())
+    out = tmp_path / 's.json'
+    rc, _, _ = run(['shadow-solve', '--lat', d['lat'], '--lon', d['lon'], '--date', '2018-08-02', '--shadow-az', d['shadow_az_deg'],
+                    '--tol', '0.5', '--json', out])
+    wins = json.loads(out.read_text())['windows']
+    assert rc == 0 and len(wins) == 1 and wins[0]['start_s'] <= d['utc_s'] <= wins[0]['end_s']
+
+  def test_no_window(self, c2k19_drive):
+    # at the real drive's position (37.7 N) in early August the sun rises at azimuth ~67 deg and sets at ~293 deg, passing
+    # south: shadows never point south (the sunrise azimuth follows cos(Az) = sin(dec) / cos(lat), dec +17.8 deg)
+    f = c2k19_drive.gps[0]
+    assert 37.5 < f.lat < 38
+    rc, so, _ = run(['shadow-solve', '--lat', f.lat, '--lon', f.lon, '--date', '2018-08-02', '--shadow-az', '180'])
+    assert rc == 1 and 'no window' in so
+
+  def test_window_across_utc_midnight(self, c2k19_drive):
+    # at the real drive's position in San Francisco, late afternoon (17:00 PDT = 00:00Z) crosses the UTC day boundary;
+    # the window keeps its true ends
+    lat, lon = c2k19_drive.gps[0].lat, c2k19_drive.gps[0].lon
+    mid = timebase.parse_iso_utc('2018-08-03T00:00:00Z')
+    az, _ = solar.sun_position(mid, lat, lon)
+    wins = chrono.shadow_windows(lat, lon, '2018-08-02', (az + 180) % 360, 1.0)
+    hit = [w for w in wins if w[0] <= mid <= w[1]]
+    assert len(hit) == 1 and hit[0][0] < mid - 60 and hit[0][1] > mid + 60
+
+  @pytest.mark.parametrize('tol', ['0', '181', 'nan'])
+  def test_invalid_tolerance(self, tol):
+    assert run(['shadow-solve', '--lat', '0', '--lon', '0', '--date', '2020-01-01', '--shadow-az', '10', '--tol', tol])[0] == 2
 
 
 # ---------------------------------------------------------------- exposure
 
-def _set_exposure(gain, integ, segs_idx=None):
-  def mutate(segs):
-    for k, evs in enumerate(segs):
-      if segs_idx is not None and k not in segs_idx:
-        continue
-      for e in evs:
-        if e.which() == 'narrowRoadCameraState':
-          e.narrowRoadCameraState.gain = gain
-          e.narrowRoadCameraState.integLines = integ
-  return mutate
-
-
 class TestExposure:
-  def _spec(self, utc0):
-    return fx.DriveSpec(utc0_s=utc0, imu=False, car_state=False, camera_odometry=False)
+  def test_legacy_camera_states_lack_gain(self, c2k19_fit, tmp_path):
+    out = tmp_path / 'exp.csv'
+    rc, _, _ = run(['exposure', c2k19_fit['root'], '--csv', out, '--json', tmp_path / 'exp.json'])
+    rows = read_csv(out)
+    rep = json.loads((tmp_path / 'exp.json').read_text())
+    c = [c for c in rep['checks'] if c['check_id'] == 'EXPOSURE_VS_SUN'][0]
+    assert rc == 0 and c['status'] == 'SKIP' and '1200 camera states' in c['summary'] and 'gain' in c['summary']
+    # the segment still gets its UTC, position and sun elevation; brightness is unknown, not guessed
+    assert len(rows) == 1 and rows[0]['seg_num'] == '40' and rows[0]['day_phase'] == 'day'
+    assert 33.5 < float(rows[0]['sun_el']) < 34.5 and rows[0]['brightness_proxy'] == '' and rows[0]['flag'] == ''
+    assert C2K19_DONGLE.encode() not in out.read_bytes()
 
-  def test_normal_noon_no_flag(self, tmp_path):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    root = _write(tmp_path, self._spec(noon))
-    out = str(tmp_path / 'exp.csv')
-    rc = chrono.main(['exposure', root, '--csv', out])
-    rows = _read_csv(out)
-    assert rc == 0
-    assert list(rows[0].keys()) == chrono.EXPOSURE_HEADER
-    assert len(rows) == 2 and all(r['flag'] == '' for r in rows)
-    assert float(rows[0]['brightness_proxy']) == pytest.approx(np.log2(0.25 / 1600), abs=1e-3)
-    assert rows[0]['day_phase'] == 'day' and float(rows[0]['sun_el']) > 70
-
-  def test_night_exposure_at_noon(self, tmp_path):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    root = _write(tmp_path, self._spec(noon), _set_exposure(16.0, 1600))
-    out = str(tmp_path / 'exp.csv')
-    js = str(tmp_path / 'exp.json')
-    rc = chrono.main(['exposure', root, '--csv', out, '--json', js])
-    rows = _read_csv(out)
-    assert rc == 1
-    assert any(r['flag'] == 'NIGHT_EXPOSURE_IN_DAYLIGHT' for r in rows)
-    rep = json.load(open(js))
-    c = [c for c in rep['checks'] if c['check_id'] == 'NIGHT_EXPOSURE_IN_DAYLIGHT']
-    assert c and c[0]['status'] == 'WARN' and c[0]['caveat'] == chrono.EXPOSURE_CAVEAT
-
-  def test_relative_dark_segment_at_noon(self, tmp_path):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    spec = fx.DriveSpec(utc0_s=noon, n_segments=3, imu=False, car_state=False, camera_odometry=False)
-    root = _write(tmp_path, spec, _set_exposure(4.0, 1600, {1}))  # 2 stops darker than the rest (e.g. a tunnel)
-    out = str(tmp_path / 'exp.csv')
-    assert chrono.main(['exposure', root, '--csv', out]) == 1
-    assert [r['flag'] for r in _read_csv(out)] == ['', 'NIGHT_EXPOSURE_IN_DAYLIGHT', '']
-
-  def test_day_exposure_at_night(self, tmp_path):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    root = _write(tmp_path, self._spec(noon + 12 * 3600), _set_exposure(1.0, 10))
-    out = str(tmp_path / 'exp.csv')
-    assert chrono.main(['exposure', root, '--csv', out]) == 1
-    rows = _read_csv(out)
-    assert all(r['flag'] == 'DAY_EXPOSURE_AT_NIGHT' for r in rows)
-    assert rows[0]['day_phase'] == 'night'
-
-  def test_no_camera_states_skips(self, tmp_path):
-    spec = fx.DriveSpec(camera_states=False, imu=False, car_state=False)
-    assert chrono.main(['exposure', _write(tmp_path, spec)]) == 0
+  def test_no_camera_states(self, ci_fits):
+    rc, so, _ = run(['exposure', ci_fits['A']['root']])
+    assert rc == 0 and 'no road camera states' in so
 
 
-def test_main_is_executable():
-  p = chrono.__file__
-  assert os.access(p, os.X_OK)
-  with open(p) as f:
-    assert f.readline().startswith('#!/usr/bin/env python3')
+# ---------------------------------------------------------------- privacy guards and CLI
 
+class TestPrivacyAndCli:
+  def test_frames_csv_refuses_identifiers(self, c2k19_fit, tmp_path, monkeypatch, c2k19_drive):
+    # if a frame row ever carried the dongle id (here: its source path), the export guard refuses to write
+    real_rows = chrono.frame_rows
 
-# ---------------------------------------------------------------- adversarial review regressions
+    def leaky(drive, tb, cam):
+      return [r + [drive.segments[0].log_path] for r in real_rows(drive, tb, cam)]
+    monkeypatch.setattr(chrono, 'frame_rows', leaky)
+    monkeypatch.setattr(chrono, 'FRAME_HEADER', chrono.FRAME_HEADER + ['source'])
+    out = tmp_path / 'frames.csv'
+    rc, _, se = run(['fit', c2k19_fit['root'], '-o', tmp_path / 'tb.json', '--frames', out])
+    assert rc == 2 and 'refusing to write' in se and not out.exists()
 
-def _shift_gps_time(spec, pred, delta_ms):
-  def mutate(segs):
-    for e, g in _gps(segs):
-      if pred(e.logMonoTime / 1e9 - spec.mono0_s):
-        g.unixTimestampMillis = g.unixTimestampMillis + delta_ms
-  return mutate
+  def test_vin_is_guarded(self, ci_fits, tmp_path, monkeypatch):
+    # drive A's real VIN is in carParams; if a frame row ever carried it, chrono's frames CSV refuses to write
+    d = logio.load_drive(segments.resolve_inputs([str(ci_fits['A']['root'])]), services={'gps'})
+    assert d.car_vin == VIN_A
+    monkeypatch.setattr(chrono, 'frame_rows', lambda drive, tb, cam: [['fcamera', 0, 0, 0, '', '0', 'x', '', '', '', drive.car_vin]])
+    out = tmp_path / 'frames.csv'
+    rc, _, se = run(['fit', ci_fits['A']['root'], '-o', tmp_path / 'tb.json', '--frames', out])
+    assert rc == 2 and 'refusing to write' in se and not out.exists()
 
+  def test_main_is_executable(self):
+    r = subprocess.run([sys.executable, chrono.__file__, '--help'], capture_output=True, text=True, env=os.environ, check=False)
+    assert r.returncode == 0 and 'shadow-solve' in r.stdout
 
-class TestReviewRegressions:
-  def test_glitch_not_masked_by_unrelated_break(self, tmp_path):
-    # a 2-fix +5 s glitch at 12 s and an unrelated persistent +3 s step at 25 s: the glitch must still FAIL
-    spec = fx.DriveSpec(n_segments=3)
+  @pytest.mark.parametrize('argv', [[], ['fit'], ['when', 'x', '--frame', 'bad'], ['nope']])
+  def test_usage_errors_exit_2(self, argv):
+    with pytest.raises(SystemExit) as e:
+      chrono.main(argv)
+    assert e.value.code == 2
 
-    def mutate(segs):
-      _shift_gps_time(spec, lambda t: 12.0 <= t < 12.2, 5000)(segs)
-      _shift_gps_time(spec, lambda t: t >= 25.0, 3000)(segs)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, mutate))
-    assert 'TIMEBASE_BREAK' in d['timebase']['flags']
-    j = _checks(d, 'GNSS_TIME_JUMP')[0]
-    assert j['status'] == 'FAIL' and 'jump(s)' in j['summary']
-    assert rc == 2
-
-  def test_forward_break_alone_is_warn(self, tmp_path):
-    spec = fx.DriveSpec(n_segments=3)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, _shift_gps_time(spec, lambda t: t >= 25.0, 3000)))
-    assert _checks(d, 'GNSS_TIME_JUMP')[0]['status'] in ('PASS', 'WARN')
-    assert rc == 1
-
-  def test_backward_break_cannot_be_suspend(self, tmp_path):
-    # GNSS UTC steps back 4 s with continuous mono: a suspend can only move (utc - mono) forward
-    spec = fx.DriveSpec(n_segments=3)
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, _shift_gps_time(spec, lambda t: t >= 12.0, -4000)))
-    j = _checks(d, 'GNSS_TIME_JUMP')[0]
-    assert j['status'] == 'FAIL' and 'suspend cannot cause' in j['summary']
-    assert j['evidence']['backward_breaks'][0]['jump_s'] == pytest.approx(-4.0, abs=0.01)
-    # the wall clock did not follow the GNSS step: that is reported as such, not as a SYSTEM_CLOCK_STEP
-    c = _checks(d, 'CLOCK_AGREEMENT')
-    assert any(x['status'] == 'INFO' and 'mirrors the TIMEBASE_BREAK' in x['summary'] for x in c)
-    assert not any('SYSTEM_CLOCK_STEP' in x['summary'] for x in c)
-    assert rc == 2
-
-  def test_implausible_gnss_time_ignored(self, tmp_path):
-    spec = fx.DriveSpec()
-
-    def garbage(segs):
-      for e, g in _gps(segs):
-        if e.logMonoTime / 1e9 - spec.mono0_s < 0.5:
-          g.unixTimestampMillis = 315_964_800_000 + 1000  # GPS epoch 1980: unresolved receiver time
-    rc, d = _fit(tmp_path, _write(tmp_path, spec, garbage))
-    assert rc == 1
-    c = _checks(d, 'GNSS_TIME_IMPLAUSIBLE')
-    assert c and c[0]['status'] == 'WARN' and c[0]['evidence']['n_dropped'] == 5
-    assert 'TIMEBASE_BREAK' not in d['timebase']['flags']
-    assert _checks(d, 'GNSS_TIME_JUMP')[0]['status'] == 'PASS'
-    assert d['timebase']['uncertainty_s'] == pytest.approx(0.2)
-
-  def test_summary_matches_check_after_ntp_correction(self, tmp_path, capsys):
-    spec = fx.DriveSpec(n_segments=3, seg_len_s=20.0, imu=False, car_state=False)
-
-    def boot_wrong(segs):
-      for evs in segs:
-        for e in evs:
-          if e.which() == 'clocks' and e.logMonoTime / 1e9 < spec.mono0_s + 15:
-            e.clocks.wallTimeNanos = e.clocks.wallTimeNanos - int(3600e9)
-    _fit(tmp_path, _write(tmp_path, spec, boot_wrong))
-    out = capsys.readouterr().out
-    assert 'system clock agreed within 0.1 s' in out and 'off by' not in out.split('UTC fit from')[1]
-
-  def test_clock_pass_is_not_independent(self, tmp_path):
-    _, d = _fit(tmp_path, _write(tmp_path, fx.DriveSpec()))
-    assert 'not independent' in _checks(d, 'CLOCK_AGREEMENT')[0]['caveat']
-    assert any('timed' in x for x in d['limitations'])
-
-  def test_bad_and_foreign_timebase(self, tmp_path, capsys):
-    spec = fx.DriveSpec()
-    root = _write(tmp_path, spec)
-    bad = tmp_path / 'bad.json'
-    bad.write_text('{"x": 1}')
-    assert chrono.main(['when', root, '--frame', '0:0', '--timebase', str(bad)]) == 2
-    assert 'not a chrono timebase.json' in capsys.readouterr().err
-    other = fx.DriveSpec(route_id='0000002b--fedcba4321', seed=1)
-    oroot = _write(tmp_path, other, name='other')
-    tbp = str(tmp_path / 'other_tb.json')
-    assert chrono.main(['fit', oroot, '-o', tbp]) == 0
-    capsys.readouterr()
-    assert chrono.main(['when', root, '--frame', '0:0', '--timebase', tbp]) == 0
-    assert 'fitted on different log files' in capsys.readouterr().err
-    assert chrono.main(['when', oroot, '--frame', '0:0', '--timebase', tbp]) == 0
-    assert 'fitted on different log files' not in capsys.readouterr().err
-
-  def test_when_extrapolation_noted(self, tmp_path, capsys):
-    spec = fx.DriveSpec()
-    root = _write(tmp_path, spec)
-    assert chrono.main(['when', root, '--mono', str(spec.end_mono_s + 30)]) == 0
-    assert 'extrapolated' in capsys.readouterr().err
-
-  @pytest.mark.parametrize('argv', [
-    ['sun', '--lat', 'nan', '--lon', '0', '--utc', '2026-01-01T00:00:00Z'],
-    ['sun', '--lat', '95', '--lon', '0', '--utc', '2026-01-01T00:00:00Z'],
-    ['sun', '--lat', '10', '--lon', '0', '--utc', '2026-01-01T00:00:00Z', '--utc-uncertainty', '-1'],
-    ['shadow-solve', '--lat', '34', '--lon', '0', '--date', '2026-06-01', '--shadow-az', '10', '--tol', '-1'],
-    ['shadow-solve', '--lat', '34', '--lon', '200', '--date', '2026-06-01', '--shadow-az', '10'],
-    ['shadow-solve', '--lat', '34', '--lon', '0', '--date', '2026-13-01', '--shadow-az', '10'],
-  ])
-  def test_invalid_inputs_exit_2(self, argv):
-    assert chrono.main(argv) == 2
-
-  def test_explicit_sun_below_horizon_no_shadow_claim(self, capsys):
-    assert chrono.main(['sun', '--lat', '34', '--lon', '-118', '--utc', '2026-06-21T08:00:00Z']) == 0
-    out = capsys.readouterr().out
-    assert 'no usable direct-sun shadows' in out and 'length/height' not in out
-
-  def test_route_sun_at_night(self, tmp_path, capsys):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    spec = fx.DriveSpec(utc0_s=noon + 12 * 3600, heading_deg=0.0, imu=False, car_state=False)
-    root = _write(tmp_path, spec)
-    out = str(tmp_path / 'sun.json')
-    assert chrono.main(['sun', root, '--frame', '1:0', '--json', out]) == 0
-    d = json.load(open(out))
-    assert d['sun_el_deg'] < -10
-    assert d['in_view'] is False and d['sun_pixel'] is None and d['shadow_side'] is None
-    assert 'below the horizon' in d['note']
-    assert 'shadows of vertical objects' not in capsys.readouterr().out
-
-  def test_shadow_window_not_cut_at_utc_midnight(self, tmp_path):
-    # west of Greenwich the local afternoon crosses 00:00Z; the window must keep its true end on the next UTC day
-    lat, lon = 34.0, -118.0
-    t = timebase.parse_iso_utc('2026-06-21T23:58:00Z')
-    saz, _ = solar.shadow(*solar.sun_position(t, lat, lon))
-    out = str(tmp_path / 'ss.json')
-    assert chrono.main(['shadow-solve', '--lat', str(lat), '--lon', str(lon), '--date', '2026-06-21', '--shadow-az', f'{saz:.4f}',
-                        '--tol', '3', '--json', out]) == 0
-    w = [w for w in json.load(open(out))['windows'] if w['start_s'] <= t <= w['end_s']]
-    assert w and w[0]['end_s'] > timebase.parse_iso_utc('2026-06-22T00:00:00Z') + 60
-
-  def test_camera_offsets_exact_projection(self):
-    # on the optical axis the simple rule holds
-    az, el = chrono.camera_offsets(0.0, 5.0, 1.0)
-    assert az == pytest.approx(0.0) and el == pytest.approx(6.0)
-    # off axis: compare with an independent rotation-matrix projection
-    ra, e, p = 30.0, 10.0, 2.0
-    v = np.array([np.cos(np.radians(e)) * np.sin(np.radians(ra)), np.sin(np.radians(e)), np.cos(np.radians(e)) * np.cos(np.radians(ra))])
-    c, s = np.cos(np.radians(p)), np.sin(np.radians(p))
-    rot = np.array([[1, 0, 0], [0, c, s], [0, -s, c]])  # camera pitched down by p, rows: right, up, forward
-    x, y, z = rot @ v
-    az, el = chrono.camera_offsets(ra, e, p)
-    assert np.tan(np.radians(az)) == pytest.approx(x / z, rel=1e-9)
-    assert np.tan(np.radians(el)) == pytest.approx(y / z, rel=1e-9)
-    assert el > e + p + 1.0  # the separable approximation would be off by over a degree here
-    assert chrono.camera_offsets(120.0, 5.0, 1.0) is None
-
-  def test_exposure_ignores_zero_gain(self, tmp_path):
-    noon = _solar_noon('2026-06-21', 34.0, -118.0)
-    spec = fx.DriveSpec(utc0_s=noon, imu=False, car_state=False, camera_odometry=False)
-
-    def zero_some(segs):
-      for k, e in enumerate(x for x in segs[0] if x.which() == 'narrowRoadCameraState'):
-        if k % 2 == 0:
-          e.narrowRoadCameraState.gain = 0.0
-    root = _write(tmp_path, spec, zero_some)
-    out = str(tmp_path / 'exp.csv')
-    assert chrono.main(['exposure', root, '--csv', out]) == 0
-    rows = _read_csv(out)
-    assert float(rows[0]['brightness_proxy']) == pytest.approx(np.log2(0.25 / 1600), abs=1e-3)
-    assert float(rows[0]['median_gain']) == pytest.approx(2.0)
+  def test_missing_route(self, tmp_path):
+    rc, _, se = run(['fit', tmp_path / 'nothing', '-o', tmp_path / 'tb.json'])
+    assert rc == 2 and 'error' in se

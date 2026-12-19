@@ -118,6 +118,7 @@ class Context:
   drops: dict[str, int]
   identifiers: list[str]
   video_hash_cache: dict[str, str] = field(default_factory=dict)
+  video_size_cache: dict[str, tuple[int, int] | None] = field(default_factory=dict)
 
   @property
   def gps_source(self) -> str | None:
@@ -126,6 +127,15 @@ class Context:
   def video_path(self, cam: str, seg_num: int) -> str | None:
     s = self.route.segment(seg_num)
     return None if s is None else s.files.get(cam)
+
+  def video_size(self, path: str | None) -> tuple[int, int] | None:
+    """Native (width, height) of a video, probed once per file."""
+    if path is None:
+      return None
+    if path not in self.video_size_cache:
+      info = frames.ffprobe_stream(path)
+      self.video_size_cache[path] = (int(info['width']), int(info['height'])) if info.get('width') and info.get('height') else None
+    return self.video_size_cache[path]
 
   def video_sha(self, path: str) -> str:
     if path not in self.video_hash_cache:
@@ -137,9 +147,14 @@ def _load_timebase(path: str) -> timebase.Timebase:
   with open(path, encoding='utf-8') as f:
     d = json.load(f)
   try:
-    return timebase.Timebase.from_json(d.get('timebase', d))
+    tb = timebase.Timebase.from_json(d.get('timebase', d))
   except (KeyError, TypeError, AttributeError) as e:
     raise ValueError(f'{path} is not a timebase.json (from chrono.py): {type(e).__name__} {e}') from None
+  if tb.source != 'none' and not tb.pieces:
+    # e.g. this tool's own still.json or track metadata, whose 'timebase' block is a summary without the fit: accepting
+    # it would label every output 'gnss' with no time at all
+    raise ValueError(f'{path} is not a timebase.json (from chrono.py): its timebase has no fitted pieces')
+  return tb
 
 
 def load_context(args, services: set[str], max_h_acc: float = gnss.MAX_H_ACC_M) -> Context:
@@ -160,11 +175,32 @@ def load_context(args, services: set[str], max_h_acc: float = gnss.MAX_H_ACC_M) 
     if s.read.truncated:
       _warn(f'segment {s.seg_num} log is damaged or truncated ({s.read.parse_error or s.read.decompress_error or "incomplete"}); ' +
             'events after the damage are missing')
-  return Context(route, drive, tb, fixes, drops, privacy.collect_identifiers(drive.init, drive.car_vin))
+  if fixes and fixes[0].fix_basis == 'evidence':
+    # 2018 logs (comma2k19) never set the receiver's fix flag: say how fixes were judged instead of hiding it
+    _warn(f'{drive.gps_service} never logged a fix flag: fixes were judged by accuracy, satellites and agreement with ' +
+          'their neighbours (gnss.apply_fix_evidence)')
+  # route: 2018 logs have no initData, so the dongle id exists only in the folder and file names
+  return Context(route, drive, tb, fixes, drops, privacy.collect_identifiers(drive.init, drive.car_vin, route=route))
 
 
 def _timebase_meta(tb: timebase.Timebase) -> dict:
   return {'source': tb.source, 'uncertainty_s': _finite(tb.uncertainty_s), 'flags': list(tb.flags)}
+
+
+def _gps_meta(ctx: Context) -> dict:
+  """Which GPS stream was used and how its fixes were judged ('flag' from the receiver, or 'evidence' for logs that
+  never set the flag)."""
+  return {'service': ctx.drive.gps_service, 'source': ctx.gps_source, 'fix_basis': ctx.fixes[0].fix_basis if ctx.fixes else None,
+          'n_logged': len(ctx.drive.gps), 'n_kept': len(ctx.fixes)}
+
+
+def frame_time_uncertainty(tb: timebase.Timebase, ref: frames.FrameRef) -> float | None:
+  """UTC uncertainty of a frame: the timebase's, combined with the frame-time fallback's (legacy logs with no
+  timestampSof: ±0.05 s from the camera's end of frame, ±0.11 s from logMonoTime)."""
+  u = _finite(tb.uncertainty_s)
+  if u is None:
+    return None
+  return math.hypot(u, float(ref.time_unc_s or 0.0))
 
 
 def _utc(tb: timebase.Timebase, mono_s: float) -> float | None:
@@ -202,16 +238,28 @@ def _latest(samples: list, mono_ns: int):
   return samples[i - 1] if i > 0 else samples[0]
 
 
-def is_turning(motion: list, mono_s: float, window_s: float = TURNING_WINDOW_S, thresh: float = TURNING_RAD_S) -> bool | None:
-  """True if |deviceMotion yaw rate| exceeds thresh within ±window_s; None without motion data."""
-  if not motion:
-    return None
-  lo = bisect.bisect_left([m.mono for m in motion], round((mono_s - window_s) * 1e9))
-  hi = bisect.bisect_right([m.mono for m in motion], round((mono_s + window_s) * 1e9))
-  near = [m for m in motion[lo:hi] if m.valid]
-  if not near:
-    return None
-  return any(abs(m.yaw_rate) > thresh for m in near)
+def is_turning(motion: list, mono_s: float, window_s: float = TURNING_WINDOW_S, thresh: float = TURNING_RAD_S,
+               gyro: list | None = None) -> bool | None:
+  """True if |yaw rate| exceeds thresh within ±window_s, from deviceMotion (locationd), else from the raw gyro z axis
+  (device frame, z down: yaw for a level device; 2018 logs such as comma2k19 have no deviceMotion). None without either."""
+  return turning_at(motion, mono_s, window_s, thresh, gyro)[0]
+
+
+def turning_at(motion: list, mono_s: float, window_s: float = TURNING_WINDOW_S, thresh: float = TURNING_RAD_S,
+               gyro: list | None = None) -> tuple[bool | None, str | None]:
+  """(turning, source) with source 'deviceMotion', 'gyro' or None (see is_turning)."""
+  lo_ns, hi_ns = round((mono_s - window_s) * 1e9), round((mono_s + window_s) * 1e9)
+  if motion:
+    monos = [m.mono for m in motion]
+    near = [m for m in motion[bisect.bisect_left(monos, lo_ns):bisect.bisect_right(monos, hi_ns)] if m.valid]
+    if near:
+      return any(abs(m.yaw_rate) > thresh for m in near), 'deviceMotion'
+  if gyro:
+    monos = [g.mono for g in gyro]
+    near = gyro[bisect.bisect_left(monos, lo_ns):bisect.bisect_right(monos, hi_ns)]
+    if near:
+      return any(abs(g.z) > thresh for g in near), 'gyro'
+  return None, None
 
 
 def _write_json(path: str, obj, identifiers) -> None:
@@ -230,7 +278,16 @@ def _write_still(rgb: np.ndarray, out_path: str, identifiers) -> None:
 
 
 def frame_table(ctx: Context, cam: str) -> list[frames.FrameRef]:
-  return frames.build_frame_table(ctx.drive.encode.get(frames.CAMERA_ENCODE_SERVICE[cam], []), cam)
+  # camera_entries: 2018 logs index every camera in one EncodeIdx service, told apart by encoder type
+  return frames.build_frame_table(frames.camera_entries(ctx.drive.encode, cam), cam)
+
+
+def _frame_missing(table: list, cam: str, seg: int, idx: int) -> str:
+  if not table:
+    return f'frame {seg}:{idx} not found: this drive has no {cam} EncodeIdx (no video index was logged for that camera)'
+  segs = sorted({f.seg_num for f in table})
+  return f'frame {seg}:{idx} not found in the {cam} EncodeIdx (segments {segs[0]}-{segs[-1]}, ' + \
+         f'frame indices 0-{max(f.frame_idx for f in table)})'
 
 
 # ---------------------------------------------------------------- thumbnails (not in logio)
@@ -461,6 +518,10 @@ def cmd_track(args) -> int:
   if not ctx.fixes:
     print('error: no usable GPS fixes', file=sys.stderr)
     return EXIT_NO_DATA
+  if ctx.drops.get('jump'):
+    # a copy of real drive A with its GPS moved 1.1 km after 30 s loses 91 fixes (9 s) here: say so, never hide it
+    _warn(f'{ctx.drops["jump"]} fix(es) dropped as position jumps (> {gnss.MAX_JUMP_MPS:g} m/s from the previous fix): a ' +
+          'receiver glitch, GNSS spoofing or a spliced log; the track is broken there. Check with consistency.py')
   if tb.source == 'none':
     _warn('no time source (no GNSS UTC): track times are omitted; the KML time slider track is not written')
 
@@ -499,7 +560,7 @@ def cmd_track(args) -> int:
   meta = {
     'tool': TOOL, 'version': TOOL_VERSION, 'generated_utc': evidence.utc_now_iso(), 'thresholds': {**_thresholds(), 'max_h_acc_m': args.max_h_acc},
     'privacy': pf.metadata(), 'drops': {'gnss': ctx.drops, 'privacy': pdrops}, 'n_points': len(kept_points), 'n_segments': len(segs),
-    'gps_source': src, 'timebase': _timebase_meta(tb), 'altitude': ALTITUDE_NOTE,
+    'gps_source': src, 'gps': _gps_meta(ctx), 'timebase': _timebase_meta(tb), 'altitude': ALTITUDE_NOTE,
     'h_acc_note': 'null h_acc means unknown (Qualcomm receivers do not report a metric accuracy), never perfect',
     'limitations': LIMITATIONS,
   }
@@ -643,7 +704,7 @@ class Refused(ValueError):
 
 @dataclass
 class FramePose:
-  ref: frames.FrameRef
+  ref: frames.FrameRef | None
   mono_s: float
   utc_s: float | None
   fix: gnss.GpsFix | None
@@ -658,6 +719,7 @@ class FramePose:
   model: camera.CameraModel | None
   video: str | None
   notes: list[str] = field(default_factory=list)
+  turning_source: str | None = None
 
   @property
   def azimuth_sigma(self) -> float:
@@ -672,33 +734,41 @@ def check_camera(cam: str, fisheye_ok: bool) -> None:
 
 
 def frame_pose(ctx: Context, ref: frames.FrameRef, cam: str) -> FramePose:
-  mono = ref.ts_sof / 1e9
+  return pose_at(ctx, ref.ts_sof, cam, ctx.video_path(cam, ref.seg_num), ref)
+
+
+def pose_at(ctx: Context, mono_ns: int, cam: str, video: str | None = None, ref: frames.FrameRef | None = None) -> FramePose:
+  """Camera position, azimuth and pitch at a log time (mono_ns): GNSS position and course, calibration and turning state.
+
+  The camera model comes from the device and sensor, or (2018 logs without initData) from the native size of `video`."""
+  mono = mono_ns / 1e9
   fix = gnss.interpolate(ctx.fixes, mono, max_gap_s=INTERP_MAX_GAP_S)
   course, csig = gnss.course_at(ctx.fixes, mono) if fix is not None else (None, 180.0)
-  calib = _latest(ctx.drive.calib, ref.ts_sof)
+  calib = _latest(ctx.drive.calib, mono_ns)
   cam_az, pitch, psig, calibrated = (None, 0.0, 4.0, False)
   if course is not None:
     cam_az, pitch, psig, calibrated = camera.camera_pose(course, calib)
-  video = ctx.video_path(cam, ref.seg_num)
-  size = None
-  if video is not None:
-    info = frames.ffprobe_stream(video)
-    if info['width'] and info['height']:
-      size = (int(info['width']), int(info['height']))
   notes = []
   model = None
   try:
-    model = camera.camera_model(ctx.drive.device_type or '', ctx.drive.sensor or '', cam, size)
+    model = camera.camera_model(ctx.drive.device_type or '', ctx.drive.sensor or '', cam, ctx.video_size(video))
   except KeyError as e:
     notes.append(f'no camera model: {e}')
   if model is not None and model.fisheye:
     notes.append(FISHEYE_CAVEAT)
-  turning = is_turning(ctx.drive.motion, mono)
+  turning, tsrc = turning_at(ctx.drive.motion, mono, gyro=ctx.drive.gyro)
   if turning:
     notes.append(TURNING_CAVEAT)
   if calib is None or str(calib.status) != 'calibrated':
     notes.append('camera not calibrated: azimuth assumes the camera points along the direction of travel (±4°)')
-  return FramePose(ref, mono, _utc(ctx.tb, mono), fix, course, csig, cam_az, pitch, psig, calibrated, calib, turning, model, video, notes)
+  return FramePose(ref, mono, _utc(ctx.tb, mono), fix, course, csig, cam_az, pitch, psig, calibrated, calib, turning, model, video,
+                   notes, tsrc)
+
+
+def camera_height(calib) -> float:
+  """Camera height above the road from calibration (calibrationd's estimate), else the typical mount height."""
+  h = _finite(calib.height_m) if calib is not None else None
+  return h if (h is not None and 0.3 <= h <= 5.0) else DEFAULT_CAM_HEIGHT_M
 
 
 def cone_ring(lat: float, lon: float, az: float, hfov: float, range_m: float, n_arc: int = CONE_ARC_POINTS) -> list[tuple[float, float]]:
@@ -751,7 +821,7 @@ def _resolve_frame(ctx: Context, args, table) -> frames.FrameRef | None:
   if args.frame is not None:
     ref = frames.find_frame(table, *args.frame)
     if ref is None:
-      print(f'error: frame {args.frame[0]}:{args.frame[1]} not found in the {args.camera} EncodeIdx', file=sys.stderr)
+      print(f'error: {_frame_missing(table, args.camera, *args.frame)}', file=sys.stderr)
     return ref
   t = timebase.parse_iso_utc(args.utc)
   if ctx.tb.source == 'none':
@@ -766,13 +836,15 @@ def _resolve_frame(ctx: Context, args, table) -> frames.FrameRef | None:
 
 def cmd_frame(args) -> int:
   check_camera(args.camera, args.fisheye_approximate)
-  ctx = load_context(args, {'encode', 'calib', 'motion', 'camera'})
+  ctx = load_context(args, {'encode', 'calib', 'motion', 'camera', 'imu'})
+  ids = ctx.identifiers
+  # refuse before anything is written, rather than leave a still without its still.json
+  export.assert_no_identifiers((args.caption or '').encode('utf-8'), ids)
   table = frame_table(ctx, args.camera)
   ref = _resolve_frame(ctx, args, table)
   if ref is None:
     return EXIT_NO_DATA
   fp = frame_pose(ctx, ref, args.camera)
-  ids = ctx.identifiers
   os.makedirs(args.output, exist_ok=True)
   for n in fp.notes:
     _warn(n)
@@ -803,19 +875,19 @@ def cmd_frame(args) -> int:
   m = fp.model
   # an uncalibrated rpy is not a measurement: do not let it roll the PhotoOverlay
   rpy = fp.calib.rpy if (fp.calib is not None and fp.calibrated) else (0.0, 0.0, 0.0)
-  h = _finite(fp.calib.height_m) if fp.calib is not None else None
-  height = h if (h is not None and 0.3 <= h <= 5.0) else DEFAULT_CAM_HEIGHT_M
+  height = camera_height(fp.calib)
   info = {
     'seg_num': ref.seg_num, 'frame_idx': ref.frame_idx, 'frame_id': ref.frame_id, 'utc_iso': _iso(fp.utc_s),
-    'uncertainty_s': _r(ctx.tb.uncertainty_s) if fp.utc_s is not None else None,
+    'uncertainty_s': _r(frame_time_uncertainty(ctx.tb, ref)) if fp.utc_s is not None else None,
+    'frame_time_basis': ref.time_basis,
     'lat': _r(fp.fix.lat, 7) if fp.fix else None, 'lon': _r(fp.fix.lon, 7) if fp.fix else None,
     'h_acc_m': _r(fp.fix.h_acc_m, 2) if fp.fix else None, 'gps_source': fp.fix.source if fp.fix else None,
     'course_deg': _r(fp.course, 3), 'camera_azimuth_deg': _r(fp.cam_az, 3),
     'azimuth_sigma_deg': _r(fp.azimuth_sigma, 2) if fp.cam_az is not None else None, 'pitch_down_deg': _r(fp.pitch_down, 3),
     'calibrated': fp.calibrated, 'hfov_deg': _r(m.hfov_deg, 3) if m else None, 'vfov_deg': _r(m.vfov_deg, 3) if m else None,
-    'camera': args.camera, 'image_sha256': img_sha, 'video_sha256': video_sha, 'turning': fp.turning,
+    'camera': args.camera, 'image_sha256': img_sha, 'video_sha256': video_sha, 'turning': fp.turning, 'turning_source': fp.turning_source,
     'camera_height_m': height, 'sun': sun, 'caption': args.caption or '', 'notes': fp.notes,
-    'timebase': _timebase_meta(ctx.tb), 'tool': TOOL, 'version': TOOL_VERSION,
+    'timebase': _timebase_meta(ctx.tb), 'gps': _gps_meta(ctx), 'tool': TOOL, 'version': TOOL_VERSION,
     'image_sha256_note': 'sha256 of the decoded RGB pixels (JPEG re-encoding changes the file bytes, not this)',
     'limitations': LIMITATIONS,
   }
@@ -915,13 +987,13 @@ def landmark_error(obs: list[tuple[float, float, float, float]], tri: geo.Triang
 
 def cmd_triangulate(args) -> int:
   check_camera(args.camera, args.fisheye_approximate)
-  ctx = load_context(args, {'encode', 'calib', 'motion', 'camera'})
+  ctx = load_context(args, {'encode', 'calib', 'motion', 'camera', 'imu'})
   table = frame_table(ctx, args.camera)
   obs, picks, pose_sigmas, haccs = [], [], [], []
   for seg, idx, u in args.pick:
     ref = frames.find_frame(table, seg, idx)
     if ref is None:
-      print(f'error: frame {seg}:{idx} not found in the {args.camera} EncodeIdx', file=sys.stderr)
+      print(f'error: {_frame_missing(table, args.camera, seg, idx)}', file=sys.stderr)
       return EXIT_NO_DATA
     fp = frame_pose(ctx, ref, args.camera)
     if fp.fix is None or fp.cam_az is None:
@@ -941,7 +1013,10 @@ def cmd_triangulate(args) -> int:
     for n in fp.notes:
       _warn(f'pick {seg}:{idx}: {n}')
     bearing = float(geo.wrap360(fp.cam_az + m.bearing_offset_deg(u)))
-    sigma = math.sqrt(fp.pose_sigma ** 2 + math.degrees(args.pick_px_sigma / m.fx) ** 2 + fp.course_sigma ** 2)
+    # independent per-pick error: the pick and the GNSS course. The calibration (pose) error is one bias shared by every
+    # pick of the drive: counting it here as well would double it and make chi2/dof meaningless (on comma2k19 9 picks of
+    # a real pole gave chi2/dof 0.003 with it); landmark_error adds it once, as a common-mode shift
+    sigma = math.hypot(math.degrees(args.pick_px_sigma / m.fx), fp.course_sigma)
     obs.append((fp.fix.lat, fp.fix.lon, bearing, sigma))
     pose_sigmas.append(fp.pose_sigma)
     haccs.append(fp.fix.h_acc_m)
@@ -976,7 +1051,8 @@ def cmd_triangulate(args) -> int:
                                       export.COLORS['warn']))
   meta = {'tool': TOOL, 'version': TOOL_VERSION, 'generated_utc': evidence.utc_now_iso(), 'camera': args.camera,
           'pick_px_sigma': args.pick_px_sigma, 'timebase': _timebase_meta(ctx.tb),
-          'error_model': '1-sigma ellipse = independent bearing errors (a-priori, scaled up but never down by chi2/dof) + one ' +
+          'error_model': '1-sigma ellipse = independent bearing errors (pick pixels and GNSS course; a-priori, scaled up but ' +
+                         'never down by chi2/dof) + one ' +
                          'calibration bias shared by all picks + GNSS observer position error; lens distortion and picking a ' +
                          'different feature in different frames are not included',
           'thresholds': {'EDGE_FRAC': EDGE_FRAC, 'MIN_MAX_INTERSECTION_DEG': 10.0}, 'limitations': LIMITATIONS}

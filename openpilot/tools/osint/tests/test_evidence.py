@@ -1,63 +1,39 @@
-import hashlib
+"""evidence.py on real recordings only (see common/realdata.py and conftest.py). Nothing here is generated.
+
+- comma2k19: an unedited 2018 segment (rlog.bz2 + fcamera.hevc). Every structural check must hold on it, and every
+  tamper test starts from a copy of it, changed the way a forger would (truncate, flip, delete, rename, reorder,
+  drop or move real events, cut real video).
+- CI drives A and B: real 2021 GPS/carState, assembled from openpilot process-replay outputs. They are NOT raw
+  device logs, so they are used for the GPS/time inventory and to show that such an assembled log is not accepted
+  as loggerd output; never to expect a structural PASS.
+"""
 import json
 import os
 import shutil
+import subprocess
+import sys
 
+import numpy as np
 import pytest
 
 from openpilot.tools.osint import evidence as E
-from openpilot.tools.osint.common import evidence as ev
-from openpilot.tools.osint.common import fixtures as fx
-from openpilot.tools.osint.common import frames, segments
+from openpilot.tools.osint.common import frames, logio, realdata, segments
 from openpilot.tools.osint.common.report import Status
 
-HAVE_FFMPEG = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
-needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason='ffmpeg/ffprobe not installed')
-DONGLE = '0123456789abcdef'
-VIDEO_SIZE = (1344, 760)   # tici + os04c10 road camera, expected GOP 20
-N_FRAMES = 100             # 5 s at 20 fps
+C2K19_SEG = f'{realdata.C2K19_ROUTE}--{realdata.C2K19_SEGMENT}'
+C2K19_DONGLE = realdata.C2K19_ROUTE.split('|')[0]
+N_FRAMES = 1200       # fcamera.hevc of the comma2k19 segment: 60 s at 20 fps
+N_EVENTS = 75966      # events in its rlog
+HAVE_FFMPEG = shutil.which('ffprobe') is not None or os.path.exists('/usr/bin/ffprobe')
 
 
-def _spec(**kw):
-  return fx.DriveSpec(**{'n_segments': 3, 'seg_len_s': 5, 'sensor': 'os04c10', **kw})
+# ---------------------------------------------------------------- helpers
+
+def seg_dir(root, n: int = realdata.C2K19_SEGMENT) -> str:
+  return os.path.join(str(root), f'{realdata.C2K19_ROUTE}--{n}')
 
 
-@pytest.fixture(autouse=True)
-def short_segments(monkeypatch):
-  # synthetic segments are 5 s long, real ones 60 s
-  monkeypatch.setitem(E.THRESHOLDS, 'SEG_DURATION_MIN_S', 1.0)
-
-
-@pytest.fixture(scope='module')
-def hevc(tmp_path_factory):
-  if not HAVE_FFMPEG:
-    pytest.skip('ffmpeg/ffprobe not installed')
-  p = str(tmp_path_factory.mktemp('video') / 'base.hevc')
-  fx.make_hevc(p, N_FRAMES, gop=20, size=VIDEO_SIZE)
-  return p, frames.index_hevc(p)
-
-
-def build(root, hevc=None, mutate=None, kinds=('rlog',), spec=None, video_segs=None):
-  """Write a synthetic route; with hevc, every segment gets fcamera.hevc and EncodeIdx aligned to it."""
-  spec = spec or _spec()
-  segs = fx.drive_events(spec)
-  if hevc is not None:
-    for s in range(spec.n_segments):
-      fx.encode_entries_for_video(hevc[1], segs, s, spec=spec)
-  if mutate:
-    mutate(segs)
-  fx.write_route(str(root), spec, segs, kinds=kinds)
-  if hevc is not None:
-    for s in (range(spec.n_segments) if video_segs is None else video_segs):
-      shutil.copy(hevc[0], seg_dir(root, s, spec) + '/fcamera.hevc')
-  return str(root)
-
-
-def seg_dir(root, n, spec=None):
-  return os.path.join(str(root), f'{(spec or _spec()).route_id}--{n}')
-
-
-def run(root, **kw):
+def run(root, **kw) -> E.Analysis:
   route = segments.resolve_inputs([str(root)])
   return E.analyze(route, route.root, **kw)
 
@@ -66,606 +42,670 @@ def find(a, check_id, scope=None):
   return [c for c in a.report.checks if c.check_id == check_id and (scope is None or c.scope == scope)]
 
 
-def status(a, check_id, scope=None):
+def one(a, check_id, scope=None):
   cs = find(a, check_id, scope)
-  assert cs, f'no {check_id} {scope}'
+  assert len(cs) == 1, f'{check_id} {scope}: {[(c.scope, c.status) for c in cs]}'
+  return cs[0]
+
+
+def worst(a, check_id):
+  cs = find(a, check_id)
+  assert cs, check_id
   return max((c.status for c in cs), key=lambda s: E._RANK[s])
 
 
-def seal(root, *extra):
+def c2k19_events(real_files) -> list:
+  """Mutable copies of every real event of the comma2k19 rlog."""
+  return realdata.load_events(real_files('c2k19/rlog'))
+
+
+def replace_log(root, events, n: int = realdata.C2K19_SEGMENT) -> None:
+  """Swap the segment's rlog.bz2 for an (uncompressed) rlog holding these real, edited events."""
+  os.remove(os.path.join(seg_dir(root, n), 'rlog.bz2'))
+  realdata.write_events(os.path.join(seg_dir(root, n), 'rlog'), events)
+
+
+def is_encode(e, etype=None) -> bool:
+  return e.which() == 'narrowRoadEncodeIdx' and (etype is None or str(e.narrowRoadEncodeIdx.type) == etype)
+
+
+def seal(root, *extra) -> int:
   return E.main(['seal', str(root), '--case', 'CASE-1', '--operator', 'analyst A', *extra])
 
 
-# ---------------------------------------------------------------- clean route
+# ---------------------------------------------------------------- the genuine 2018 segment
 
-@needs_ffmpeg
-class TestClean:
-  def test_inventory_seal_verify(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    a = run(root)
-    bad = [(c.check_id, c.scope, c.status, c.summary) for c in a.report.checks if c.status not in (Status.PASS, Status.SKIP, Status.INFO)]
-    assert not bad
-    ids = {c.check_id for c in a.report.checks}
-    for cid in ('SEG_GAP', 'LOCK_PRESENT', 'LOG_TRUNCATED', 'START_SENTINEL', 'END_SENTINEL', 'MONO_ORDER', 'INITDATA_CONSISTENT',
-                'CROSS_SEG_GAP', 'SEG_DURATION', 'SERVICE_GAPS', 'ENCODE_CONTINUITY', 'VIDEO_FRAME_COUNT', 'VIDEO_KEYFRAMES',
-                'VIDEO_SIZES', 'VIDEO_RESOLUTION', 'QCAM_PTS', 'SUSPEND_DIVERGENCE', 'INVENTORY'):
-      assert cid in ids
-    assert status(a, 'VIDEO_SIZES') == Status.PASS and status(a, 'VIDEO_RESOLUTION') == Status.PASS
-    inv = find(a, 'INVENTORY')[0]
-    assert inv.evidence['km_usable_gps'] > 0.1 and inv.evidence['utc_span'][0].startswith('2026-05-28T')
-    assert a.report.limitations == E.LIMITATIONS
-    assert a.report.params['thresholds']['SEG_DURATION_MAX_S'] == 75.0
-
-    out_json, out_md = str(tmp_path / 'inv.json'), str(tmp_path / 'inv.md')
-    assert E.main(['inventory', root, '--json', out_json, '--md', out_md]) == 0
-    d = json.load(open(out_json))
-    assert d['tool'] == 'evidence' and d['counts']['FAIL'] == 0 and all(i['sha256'] for i in d['inputs'])
-    assert 'SEG_GAP' in open(out_md).read()
-
-    assert seal(root) == 0
-    out = capsys.readouterr().out
-    digest = ev.sha256_file(os.path.join(root, E.MANIFEST))
-    assert digest in out and E.DIGEST_ADVICE in out
-    assert open(os.path.join(root, E.MANIFEST_SHA)).read() == f'{digest}  MANIFEST.json\n'
-    man = json.load(open(os.path.join(root, E.MANIFEST)))
-    assert man['schema'] == 'osint-manifest/1' and man['case_id'] == 'CASE-1' and man['route_id'] == _spec().route_id
-    assert [s['seg_num'] for s in man['segments']] == [0, 1, 2]
-    s0 = man['segments'][0]
-    assert s0['start_sentinel'] == 'startOfRoute' and s0['end_sentinel'] == 'endOfSegment'
-    assert s0['events_parsed']['rlog'] > 0 and s0['events_parsed']['qlog'] is None
-    assert [f['relpath'] for f in s0['files']] == sorted(f['relpath'] for f in s0['files'])
-    fh = {f['role']: f for f in s0['files']}
-    assert fh['fcamera']['sha256'] == ev.sha256_file(os.path.join(root, fh['fcamera']['relpath']))
-    assert man['provenance']['git_remote_host_only'] == 'github.com' and man['provenance']['device_type'] == 'tici'
-    assert man['integrity_summary']['SEG_GAP'] == 'PASS'
-    ents = ev.Ledger(os.path.join(root, E.CUSTODY)).entries()
-    assert len(ents) == 1 and ents[0]['action'] == 'seal' and ents[0]['inputs'] == []
-    assert [o['path'] for o in ents[0]['outputs']] == [E.MANIFEST, E.REPORT]
-    assert ents[0]['extra']['manifest_sha256'] == digest
-
-    assert E.main(['verify', root]) == 0
-    assert 'VERIFIED: files unchanged since sealing at ' + man['sealed_utc'] in capsys.readouterr().out
-
-  def test_flip_byte_in_video(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    assert seal(root) == 0
-    fx.flip_byte(os.path.join(seg_dir(root, 1), 'fcamera.hevc'), 500)
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    out = capsys.readouterr().out
-    lines = [x for x in out.splitlines() if 'MODIFIED' in x]
-    assert len(lines) == 1 and 'seg 1' in lines[0] and 'fcamera.hevc' in lines[0]
-
-  def test_ledger_edit(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    assert seal(root) == 0
-    out_file = tmp_path / 'r' / 'clip.mp4'
-    out_file.write_bytes(b'clip')
-    assert E.main(['log', root, '--operator', 'analyst B', '--action', 'export-clip', '--inputs',
-                   os.path.join(seg_dir(root, 0), 'fcamera.hevc'), '--outputs', str(out_file), '--note', 'for report']) == 0
-    assert E.main(['verify', root]) == 0
-    led = os.path.join(root, E.CUSTODY)
-    lines = open(led).read().splitlines()
-    e1 = json.loads(lines[1])
-    assert e1['outputs'][0]['path'] == 'clip.mp4' and e1['outputs'][0]['sha256'] == hashlib.sha256(b'clip').hexdigest()
-    e1['operator'] = 'someone else'
-    lines[1] = ev.canonical_json(e1).decode()
-    open(led, 'w').write('\n'.join(lines) + '\n')
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    assert 'LEDGER BROKEN at seq 1' in capsys.readouterr().out
-
-  def test_extra_and_missing_files(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    assert seal(root, '--no-video') == 0
-    (tmp_path / 'r' / f'{_spec().route_id}--2' / 'planted.txt').write_text('x')
-    os.remove(os.path.join(seg_dir(root, 0), 'rlog.zst'))
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    out = capsys.readouterr().out
-    assert 'EXTRA: seg 2' in out and 'planted.txt' in out
-    assert 'MISSING: seg 0' in out and 'rlog.zst' in out
-
-  def test_manifest_swap_detected(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    assert seal(root, '--no-video') == 0
-    mp = os.path.join(root, E.MANIFEST)
-    man = json.load(open(mp))
-    man['operator'] = 'forged'
-    ev.write_canonical(mp, man)
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    out = capsys.readouterr().out
-    assert 'MANIFEST CHANGED' in out and 'entry 0 manifest_sha256' in out
-
-  def test_report_edit_detected(self, tmp_path, hevc, capsys):
-    root = build(tmp_path / 'r', hevc)
-    assert seal(root, '--no-video') == 0
-    rp = os.path.join(root, E.REPORT)
-    d = json.load(open(rp))
-    d['checks'][0]['status'] = 'FAIL'
-    json.dump(d, open(rp, 'w'))
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    assert f'MODIFIED: {E.REPORT}' in capsys.readouterr().out
+@pytest.fixture(scope='module')
+def genuine(_c2k19_master):
+  """Full analysis (hashes and video) of the unedited comma2k19 segment, shared by the read-only tests."""
+  return run(_c2k19_master)
 
 
-# ---------------------------------------------------------------- structural faults
+class TestGenuine2018:
+  def test_no_false_alarms(self, genuine):
+    # an unedited original: nothing may need explanation. The only WARN is true: segments 0-39 are not in the copy.
+    st = {c.check_id: c.status for c in genuine.report.checks if c.status in (Status.FAIL, Status.WARN)}
+    assert st == {'SEG_GAP': Status.WARN}
+    assert one(genuine, 'SEG_GAP').summary == 'route starts at segment 40'
+    assert genuine.report.exit_code() == 1
 
-class TestStructure:
-  def test_segment_gap(self, tmp_path):
-    root = build(tmp_path / 'r')
-    shutil.rmtree(seg_dir(root, 1))
-    a = run(root, no_video=True)
-    c = find(a, 'SEG_GAP')[0]
-    assert c.status == Status.FAIL and c.evidence['missing'] == [1] and 'deleter' in c.caveat
-    assert a.report.exit_code() == 2
+  def test_legacy_format_skips_sentinels_and_initdata(self, genuine):
+    for cid in ('START_SENTINEL', 'END_SENTINEL'):
+      c = one(genuine, cid, 'seg 40 rlog')
+      assert c.status == Status.SKIP and c.summary == '2018 log format: no sentinels'
+      assert 'sensorEventsDEPRECATED' in c.evidence['legacy_markers']
+    c = one(genuine, 'INITDATA_CONSISTENT')
+    assert c.status == Status.SKIP and c.summary.startswith('2018 log format')
+    st = genuine.stats[0]
+    assert st.legacy and st.n_sentinels == 0 and st.init is None and st.current_markers == []
+    # 2018 EncodeIdx never carried keyframe flags, sizes or start-of-frame times: none of the 3754 rows has any
+    assert st.encode_meta_rows == 0
+    assert (st.first_which, st.second_which) == ('sensorEventsDEPRECATED', 'controlsState')
 
-  def test_route_starting_late_is_warn(self, tmp_path):
-    root = build(tmp_path / 'r')
-    shutil.rmtree(seg_dir(root, 0))
-    a = run(root, no_video=True)
-    assert status(a, 'SEG_GAP') == Status.WARN
-    # seg 1 is not seg 0, so startOfSegment is right
-    assert status(a, 'START_SENTINEL') == Status.PASS
+  def test_log_complete(self, genuine):
+    c = one(genuine, 'LOG_TRUNCATED', 'seg 40 rlog')
+    assert c.status == Status.PASS
+    assert c.evidence['events_parsed'] == N_EVENTS and c.evidence['compression'] == 'bz2'
 
-  def test_lock(self, tmp_path):
-    root = build(tmp_path / 'r')
-    open(os.path.join(seg_dir(root, 2), 'rlog.lock'), 'w').close()
-    a = run(root, no_video=True)
-    assert status(a, 'LOCK_PRESENT', 'seg 2') == Status.WARN
-    assert status(a, 'LOCK_PRESENT', 'seg 0') == Status.PASS
-    assert E.main(['inventory', root, '--no-video']) == 1
+  def test_mono_order_per_encoder_type(self, genuine):
+    # three encoders interleave in one EncodeIdx service; each is in order on its own, and every road and driver
+    # event was written twice (1200 + 627 exact duplicates), the lossless clip encoder's once
+    c = one(genuine, 'MONO_ORDER', 'seg 40 rlog')
+    assert c.status == Status.PASS
+    assert c.evidence['service_backsteps'] == {}
+    assert c.evidence['encode_idx_exact_duplicates'] == {'narrowRoadEncodeIdx (fullHEVC)': 1200, 'narrowRoadEncodeIdx (frontDEPRECATED)': 627}
+    # procLog is stamped before proclogd walks /proc: it trails other services by up to 0.10 s on this drive
+    assert 0.05 < c.evidence['late_stamped_max_lag_s']['procLog'] < 0.2
+    assert c.evidence['max_cross_service_back_s'] < E.THRESHOLDS['MONO_INTERLEAVE_TOL_S']
 
-  def test_truncated_log(self, tmp_path):
-    root = build(tmp_path / 'r')
-    fx.truncate_file(os.path.join(seg_dir(root, 0), 'rlog.zst'), 0.5)
-    fx.truncate_file(os.path.join(seg_dir(root, 2), 'rlog.zst'), 0.5)
-    a = run(root, no_video=True)
-    c = find(a, 'LOG_TRUNCATED', 'seg 0 rlog')[0]
-    assert c.status == Status.FAIL and c.evidence['decompress_complete'] is False and c.evidence['events_parsed'] > 0
-    assert status(a, 'LOG_TRUNCATED', 'seg 2 rlog') == Status.WARN   # final segment: power loss
-    assert status(a, 'LOG_TRUNCATED', 'seg 1 rlog') == Status.PASS
-    assert status(a, 'END_SENTINEL', 'seg 0 rlog') == Status.FAIL
-    assert status(a, 'END_SENTINEL', 'seg 2 rlog') == Status.WARN
+  def test_encode_continuity_per_encoder(self, genuine):
+    road = one(genuine, 'ENCODE_CONTINUITY', 'seg 40 fcamera')
+    drv = one(genuine, 'ENCODE_CONTINUITY', 'seg 40 dcamera')
+    clip = one(genuine, 'ENCODE_CONTINUITY', 'seg 40 fcamera fullLosslessClipDEPRECATED')
+    for c, rows, dups in ((road, N_FRAMES, 1200), (drv, 627, 627), (clip, 100, 0)):
+      assert c.status == Status.PASS, c.summary
+      assert c.evidence['rows'] == rows and c.evidence['exact_duplicates_dropped'] == dups
+      assert c.evidence['segment_id_start'] == {40: 0}
+    # every road frame the camera captured is in the encoder index
+    assert road.evidence['camera_state'] == 'narrowRoadCameraState' and road.evidence['frame_id_missing'] == 0
 
-  def test_missing_end_sentinel(self, tmp_path):
-    def mut(segs):
-      fx.drop_events(segs, 0, lambda e: e.which() == 'sentinel' and str(e.sentinel.type) == 'endOfSegment')
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    assert status(a, 'END_SENTINEL', 'seg 0 rlog') == Status.FAIL
-    assert status(a, 'END_SENTINEL', 'seg 1 rlog') == Status.PASS
+  def test_segment_duration(self, genuine):
+    c = one(genuine, 'SEG_DURATION', 'seg 40')
+    assert c.status == Status.PASS and abs(c.evidence['duration_s'] - 60.0) < 0.5
 
-  def test_bad_start_sentinel_and_early_end_of_route(self, tmp_path):
-    def mut(segs):
-      for e in segs[1]:
-        if e.which() == 'sentinel':
-          e.sentinel.type = 'startOfRoute' if str(e.sentinel.type) == 'startOfSegment' else 'endOfRoute'
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    assert status(a, 'START_SENTINEL', 'seg 1 rlog') == Status.FAIL
-    assert status(a, 'END_SENTINEL', 'seg 1 rlog') == Status.WARN
+  @pytest.mark.skipif(not HAVE_FFMPEG, reason='ffprobe not installed')
+  def test_video(self, genuine):
+    c = one(genuine, 'VIDEO_FRAME_COUNT', 'seg 40 fcamera')
+    assert c.status == Status.PASS and c.evidence['n_frames'] == N_FRAMES == c.evidence['encode_rows']
+    k = one(genuine, 'VIDEO_KEYFRAMES', 'seg 40 fcamera')
+    # the EON encoder wrote an I picture every 15 frames; the log has no keyframe flags to compare them with
+    assert k.status == Status.INFO and k.evidence['file_keyframes'] == 80 and k.evidence['keyframe_intervals'] == [15]
+    assert k.evidence['random_access_points'] == 1
+    assert one(genuine, 'VIDEO_SIZES', 'seg 40 fcamera').status == Status.SKIP
+    r = one(genuine, 'VIDEO_RESOLUTION', 'seg 40 fcamera')
+    assert r.status == Status.INFO and r.evidence['file'] == [1164, 874] and r.evidence['inferred_from_size'][0] == 'neo'
 
-  def test_mono_order(self, tmp_path):
-    def mut(segs):
-      g = [e for e in segs[1] if e.which() == 'gpsLocationExternal']
-      a, b = g[3], g[23]   # 10 Hz: 2 s apart
-      a.logMonoTime, b.logMonoTime = b.logMonoTime, a.logMonoTime
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'MONO_ORDER', 'seg 1 rlog')[0]
+  def test_inventory_uses_ublox(self, genuine):
+    inv = one(genuine, 'INVENTORY').evidence
+    # the 10 Hz u-blox stream (fix flag never logged, judged by evidence) is chosen over the 1 Hz Android one
+    assert inv['gps_service'] == 'gpsLocationExternal' and inv['gps_fix_basis'] == 'evidence'
+    assert inv['gps_fixes_by_service'] == {'gpsLocationExternal': 579, 'gpsLocation': 30}
+    assert inv['gps_usable'] == 579
+    assert inv['timebase']['source'] == 'gnss-ublox' and inv['timebase']['uncertainty_s'] <= 0.25
+    assert inv['utc_span'][0].startswith('2018-08-02T16:14:4') and inv['utc_span'][1].startswith('2018-08-02T16:15:4')
+    assert inv['utc_span_basis'] == 'logs'
+    assert inv['bytes_total'] == realdata.SOURCES['c2k19/rlog'].size + realdata.SOURCES['c2k19/fcamera'].size
+
+  def test_distance_matches_wheel_speed(self, genuine, _c2k19_master):
+    # GNSS distance against the car's own wheel-speed odometry (independent of GPS); wheel speed scale is
+    # typically within 1-3 % of true speed, so 3 % bounds the difference
+    km = one(genuine, 'INVENTORY').evidence['km_usable_gps']
+    d = logio.load_drive(segments.resolve_inputs([str(_c2k19_master)]), services={'car'})
+    t = np.array([c.mono for c in d.car]) / 1e9
+    v = np.array([c.v_ego for c in d.car])
+    car_km = float(np.sum(v[:-1] * np.diff(t))) / 1000
+    assert 0.9 < km < 1.1
+    assert abs(km - car_km) / car_km < 0.03
+
+  def test_suspend_divergence_steady(self, genuine):
+    c = one(genuine, 'SUSPEND_DIVERGENCE')
+    # GPS fixes and road EncodeIdx interleave in the file; their offset never steps
+    assert c.status == Status.PASS and abs(c.evidence['median_offset_s']) < 0.1 and c.evidence['pairs'] > 500
+    assert c.evidence['steps'] == []
+
+  def test_service_gaps(self, genuine):
+    c = one(genuine, 'SERVICE_GAPS', 'seg 40')
+    assert c.status == Status.PASS
+    assert c.evidence['services']['narrowRoadEncodeIdx']['observed_hz'] == pytest.approx(20.0, abs=0.2)
+    # 579 u-blox fixes in 60 s: a 10 Hz receiver that skipped some epochs, never for longer than the gap limit
+    assert 9.5 < c.evidence['services']['gpsLocationExternal']['observed_hz'] <= 10.0
+    assert c.evidence['services']['gpsLocationExternal']['max_gap_s'] < c.evidence['services']['gpsLocationExternal']['gap_limit_s']
+
+
+# ---------------------------------------------------------------- assembled (non-device) logs
+
+@pytest.fixture(scope='module')
+def ci(_ci_masters):
+  return {k: run(v, no_video=True) for k, v in _ci_masters.items()}
+
+
+class TestAssembledLogs:
+  """CI drives are process-replay outputs: no initData, no sentinels. They must never pass as loggerd output."""
+
+  def test_not_loggerd_output(self, ci):
+    for a in ci.values():
+      c = one(a, 'START_SENTINEL', 'seg 0 rlog')
+      assert c.status == Status.FAIL and 'not loggerd output' in c.caveat
+      assert c.evidence['current_only_services']          # selfdriveState etc.: never the 2018 format
+      assert one(a, 'INITDATA_CONSISTENT').status == Status.FAIL
+      assert not a.stats[0].legacy
+      assert a.report.exit_code() == 2
+
+  def test_inventory_drive_a(self, ci, _ci_masters):
+    inv = one(ci['A'], 'INVENTORY').evidence
+    assert inv['gps_fix_basis'] == 'flag' and inv['gps_fixes'] == inv['gps_usable'] == 598
+    assert inv['timebase']['source'] == 'gnss-ublox'
+    assert inv['utc_span'][0].startswith('2021-01-05T01:26:2')
+    d = logio.load_drive(segments.resolve_inputs([str(_ci_masters['A'])]), services={'car'})
+    t = np.array([c.mono for c in d.car]) / 1e9
+    v = np.array([c.v_ego for c in d.car])
+    car_km = float(np.sum(v[:-1] * np.diff(t))) / 1000
+    assert abs(inv['km_usable_gps'] - car_km) / car_km < 0.03   # wheel-speed scale, see the comma2k19 test
+
+  def test_inventory_drive_b_without_fix(self, ci):
+    # B starts with ~44 s without a fix: the receiver's own flag rejects 443 of 600 fixes
+    inv = one(ci['B'], 'INVENTORY').evidence
+    assert inv['gps_fixes'] == 600 and inv['gps_dropped']['no_fix'] == 443
+    assert inv['gps_usable'] == 152 and inv['gps_fix_basis'] == 'flag'
+    assert inv['utc_span'] is not None and inv['utc_span'][0].startswith('2021-01-02T')
+
+
+def test_drive_without_gps(model_events, tmp_path):
+  # the real model replay has no GPS: no GNSS time, nothing to compare the log clock with
+  realdata.write_events(tmp_path / 'r' / '000001d4--2648a9a404--0' / 'rlog', model_events)
+  a = run(tmp_path / 'r', no_video=True)
+  assert one(a, 'SUSPEND_DIVERGENCE').status == Status.SKIP
+  inv = one(a, 'INVENTORY')
+  assert 'no GNSS time' in inv.summary and inv.evidence['gps_fixes'] == 0 and inv.evidence['gps_service'] is None
+  # modelV2 is current-only: never excused as the 2018 format
+  assert not a.stats[0].legacy and 'modelV2' in a.stats[0].current_markers
+
+
+# ---------------------------------------------------------------- tampered copies of the real log
+
+class TestLogTamper:
+  def test_truncated_final_segment_is_warn(self, c2k19_route):
+    realdata.truncate_file(os.path.join(seg_dir(c2k19_route), 'rlog.bz2'), 0.5)
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    c = one(a, 'LOG_TRUNCATED', 'seg 40 rlog')
+    # power loss truncates the last segment legitimately; bz2 compresses evenly, so about half the events remain
+    assert c.status == Status.WARN and not c.evidence['decompress_complete']
+    assert 0.3 * N_EVENTS < c.evidence['events_parsed'] < 0.7 * N_EVENTS
+    assert one(a, 'SEG_DURATION', 'seg 40').status == Status.WARN
+
+  def test_truncated_earlier_segment_is_fail(self, c2k19_route):
+    shutil.copytree(seg_dir(c2k19_route), seg_dir(c2k19_route, 41))
+    realdata.truncate_file(os.path.join(seg_dir(c2k19_route), 'rlog.bz2'), 0.5)
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    assert one(a, 'LOG_TRUNCATED', 'seg 40 rlog').status == Status.FAIL
+    assert one(a, 'LOG_TRUNCATED', 'seg 41 rlog').status == Status.PASS
+
+  def test_flipped_byte(self, c2k19_route):
+    p = os.path.join(seg_dir(c2k19_route), 'rlog.bz2')
+    realdata.flip_byte(p, os.path.getsize(p) // 2)
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'LOG_TRUNCATED', 'seg 40 rlog')
+    assert c.status == Status.WARN and c.evidence['decompress_error'].startswith('bz2')
+    assert c.evidence['events_parsed'] < N_EVENTS
+
+  def test_empty_log(self, c2k19_route):
+    open(os.path.join(seg_dir(c2k19_route), 'rlog.bz2'), 'wb').close()
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    assert one(a, 'LOG_TRUNCATED', 'seg 40 rlog').summary == 'rlog.bz2 is empty (0 events)'
+    # an empty file shows no 2018 format, so it is not excused from the sentinel and initData checks
+    assert one(a, 'START_SENTINEL', 'seg 40 rlog').status == Status.FAIL
+
+  def test_deleted_log(self, c2k19_route):
+    os.remove(os.path.join(seg_dir(c2k19_route), 'rlog.bz2'))
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'LOG_TRUNCATED')
+    assert c.status == Status.FAIL and c.summary == 'no rlog or qlog files found'
+
+  def test_deleted_log_in_one_segment(self, c2k19_route):
+    shutil.copytree(seg_dir(c2k19_route), seg_dir(c2k19_route, 41))
+    os.remove(os.path.join(seg_dir(c2k19_route), 'rlog.bz2'))
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    c = one(a, 'LOG_TRUNCATED', 'seg 40')
+    assert c.status == Status.FAIL and 'no rlog or qlog' in c.summary and c.evidence['files'] == ['fcamera']
+    assert one(a, 'LOG_TRUNCATED', 'seg 41 rlog').status == Status.PASS
+
+  def test_duplicated_segment_overlaps(self, c2k19_route):
+    # the same real segment presented again as segment 41: both logs claim the same 60 s
+    shutil.copytree(seg_dir(c2k19_route), seg_dir(c2k19_route, 41))
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    c = one(a, 'CROSS_SEG_GAP')
+    assert c.status == Status.FAIL and c.evidence['boundaries'][0]['gap_s'] == pytest.approx(-60.0, abs=0.5)
+    assert one(a, 'SEG_GAP').status == Status.WARN   # starts at 40, 40-41 consecutive
+
+  def test_missing_segment(self, c2k19_route):
+    shutil.copytree(seg_dir(c2k19_route), seg_dir(c2k19_route, 42))
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    c = one(a, 'SEG_GAP')
+    assert c.status == Status.FAIL and c.evidence['missing'] == [41]
+
+  def test_lock_file(self, c2k19_route):
+    open(os.path.join(seg_dir(c2k19_route), 'rlog.lock'), 'wb').close()
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'LOCK_PRESENT', 'seg 40')
+    assert c.status == Status.WARN and c.evidence['locks'] == ['rlog.lock']
+
+  def test_encode_event_moved_back(self, c2k19_route, real_files):
+    # both logged copies of road frame 600 restamped 0.5 s earlier, as an editor shifting a frame would
+    evs = c2k19_events(real_files)
+    moved = [e for e in evs if is_encode(e, 'fullHEVC') and e.narrowRoadEncodeIdx.segmentId == 600]
+    assert len(moved) == 2
+    for e in moved:
+      e.logMonoTime -= 500_000_000
+    replace_log(c2k19_route, evs)
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'MONO_ORDER', 'seg 40 rlog')
+    assert c.status == Status.FAIL
+    back = c.evidence['service_backsteps']
+    assert list(back) == ['narrowRoadEncodeIdx (fullHEVC)'] and back['narrowRoadEncodeIdx (fullHEVC)']['count'] == 1
+    assert back['narrowRoadEncodeIdx (fullHEVC)']['max_back_s'] == pytest.approx(0.45, abs=0.03)   # 0.5 s minus one frame
+
+  def test_gps_events_reordered(self, c2k19_route, real_files):
+    evs = c2k19_events(real_files)
+    idx = [i for i, e in enumerate(evs) if e.which() == 'gpsLocationExternal']
+    i, j = idx[100], idx[101]
+    evs[i], evs[j] = evs[j], evs[i]
+    replace_log(c2k19_route, evs)
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'MONO_ORDER', 'seg 40 rlog')
     assert c.status == Status.FAIL and 'gpsLocationExternal' in c.evidence['service_backsteps']
-    assert c.evidence['service_backsteps']['gpsLocationExternal']['max_back_s'] == pytest.approx(2.0, abs=0.01)
-    assert status(a, 'MONO_ORDER', 'seg 0 rlog') == Status.PASS
+    # u-blox fixes come at 10 Hz, so the swapped pair steps back by one period
+    assert c.evidence['service_backsteps']['gpsLocationExternal']['max_back_s'] == pytest.approx(0.1, abs=0.02)
 
-  def test_mono_interleave_warn(self, tmp_path):
-    def mut(segs):
-      d = [e for e in segs[1] if e.which() == 'deviceState']
-      d[3].logMonoTime = d[3].logMonoTime - 200_000_000   # logged 0.2 s late relative to its neighbours
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    assert status(a, 'MONO_ORDER', 'seg 1 rlog') == Status.WARN
+  @pytest.mark.skipif(not HAVE_FFMPEG, reason='ffprobe not installed')
+  def test_encode_rows_removed(self, c2k19_route, real_files):
+    # 50 road frames (2.5 s) deleted from the encoder index, as when a clip is cut out of a drive
+    evs = realdata.drop_events(c2k19_events(real_files),
+                               lambda e: is_encode(e, 'fullHEVC') and 500 <= e.narrowRoadEncodeIdx.segmentId < 550)
+    replace_log(c2k19_route, evs)
+    a = run(c2k19_route, do_hash=False)
+    c = one(a, 'ENCODE_CONTINUITY', 'seg 40 fcamera')
+    assert c.status == Status.FAIL
+    assert c.evidence['frame_id_missing'] == 50 and c.evidence['encode_id_gaps'] == [[48491, 48540]]
+    assert c.evidence['segment_id_gaps'] == [[500, 549]]
+    assert sum(b - a_ + 1 for a_, b in c.evidence['missing_frames_seen_by_camera']) == 50
+    v = one(a, 'VIDEO_FRAME_COUNT', 'seg 40 fcamera')
+    assert v.status == Status.FAIL and (v.evidence['n_frames'], v.evidence['encode_rows']) == (N_FRAMES, N_FRAMES - 50)
+    # the other encoders are untouched
+    assert one(a, 'ENCODE_CONTINUITY', 'seg 40 dcamera').status == Status.PASS
 
-  def test_initdata_changed(self, tmp_path):
-    def mut(segs):
-      assert segs[2][0].which() == 'initData'
-      segs[2][0].initData.gitCommit = 'f00dbabe'
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'INITDATA_CONSISTENT')[0]
-    assert c.status == Status.FAIL and 'git_commit' in c.summary and c.evidence['differs'] == {'seg 2 rlog': ['git_commit']}
-    assert 'f00dbabe' not in json.dumps(a.report.to_dict())
+  def test_start_cut_off(self, c2k19_route, real_files):
+    # no sentinels in the 2018 format: a log whose first 35 s were cut is caught by its duration and by the encoder
+    # segmentId, which starts at ~700 (35 s at 20 fps) instead of 0
+    evs = c2k19_events(real_files)
+    t0 = min(e.logMonoTime for e in evs)
+    evs = realdata.drop_events(evs, lambda e: e.logMonoTime < t0 + 35_000_000_000)
+    replace_log(c2k19_route, evs)
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    d = one(a, 'SEG_DURATION', 'seg 40')
+    assert d.status == Status.WARN and d.evidence['duration_s'] == pytest.approx(25.0, abs=0.5)
+    c = one(a, 'ENCODE_CONTINUITY', 'seg 40 fcamera')
+    assert c.status == Status.FAIL and 'segmentId gaps' in c.summary
+    assert 690 <= c.evidence['segment_id_start'][40] <= 710   # EncodeIdx is logged 45-105 ms after the frame
 
-  def test_cross_segment_gap_and_overlap(self, tmp_path):
-    def mut(segs):
-      for e in segs[2]:
-        if e.which() != 'initData':
-          e.logMonoTime = e.logMonoTime + 3_000_000_000
-      for e in segs[1]:
-        if e.which() != 'initData':
-          e.logMonoTime = e.logMonoTime + 7_000_000_000
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'CROSS_SEG_GAP')[0]
-    st = {(b['from_seg'], b['to_seg']): b['status'] for b in c.evidence['boundaries']}
-    assert st == {(0, 1): 'WARN', (1, 2): 'FAIL'} and c.status == Status.FAIL
+  def test_stripping_2018_services_loses_the_exemption(self, c2k19_route, real_files):
+    # a log without the 2018-only services is judged as a current log: no sentinels, no initData and doubled
+    # EncodeIdx events all need explanation
+    evs = realdata.drop_events(c2k19_events(real_files), lambda e: e.which() in logio.LEGACY_MARKERS or (
+      is_encode(e) and str(e.narrowRoadEncodeIdx.type) in logio.LEGACY_ENCODE_TYPES))
+    replace_log(c2k19_route, evs)
+    a = run(c2k19_route, do_hash=False, no_video=not HAVE_FFMPEG)
+    assert not a.stats[0].legacy
+    assert one(a, 'START_SENTINEL', 'seg 40 rlog').status == Status.FAIL
+    assert one(a, 'INITDATA_CONSISTENT').status == Status.FAIL
+    c = one(a, 'ENCODE_CONTINUITY', 'seg 40 fcamera')
+    assert c.status == Status.FAIL and '1200 exact duplicate events' in c.summary
+    if HAVE_FFMPEG:
+      # a current-format log must carry keyframe flags and frame sizes; zero metadata is not excused as 'unknown'
+      for cid in ('VIDEO_KEYFRAMES', 'VIDEO_SIZES'):
+        v = one(a, cid, 'seg 40 fcamera')
+        assert v.status == Status.FAIL and v.evidence['log_format'] == 'current', (cid, v.summary)
 
-  def test_segment_duration_default_threshold(self, tmp_path, monkeypatch):
-    monkeypatch.setitem(E.THRESHOLDS, 'SEG_DURATION_MIN_S', 30.0)
-    a = run(build(tmp_path / 'r'), no_video=True)
-    assert status(a, 'SEG_DURATION', 'seg 0') == Status.WARN
-    assert status(a, 'SEG_DURATION', 'seg 2') == Status.INFO   # final segment may be short
+  def test_current_encoder_metadata_loses_the_exemption(self, c2k19_route, real_files):
+    # the real frame sizes of fcamera.hevc written into the real fullHEVC rows, as current loggerd logs them: a log
+    # with that metadata is not a 2018 log, whatever deprecated services it also carries
+    sizes = frames.index_hevc(str(real_files('c2k19/fcamera'))).frame_sizes
+    evs = c2k19_events(real_files)
+    n = 0
+    for e in evs:
+      if is_encode(e, 'fullHEVC'):
+        e.narrowRoadEncodeIdx.len = int(sizes[e.narrowRoadEncodeIdx.segmentId])
+        n += 1
+    assert n == 2 * N_FRAMES
+    replace_log(c2k19_route, evs)
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    st = a.stats[0]
+    assert st.legacy_markers and not st.current_markers and st.encode_meta_rows == n and not st.legacy
+    assert one(a, 'START_SENTINEL', 'seg 40 rlog').status == Status.FAIL
+    assert one(a, 'ENCODE_CONTINUITY', 'seg 40 fcamera').status == Status.FAIL
 
-  def test_service_gap(self, tmp_path):
-    def mut(segs):
-      t0 = (100 + 5 + 1.0) * 1e9
-      fx.drop_events(segs, 1, lambda e: e.which() == 'gpsLocationExternal' and t0 <= e.logMonoTime < t0 + 2.5e9)
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'SERVICE_GAPS', 'seg 1')[0]
-    assert c.status == Status.WARN and 'tunnels' in c.caveat
-    g = c.evidence['services']['gpsLocationExternal']
-    assert g['max_gap_s'] == pytest.approx(2.6, abs=0.05) and g['expected_hz'] == 10.0
-    assert status(a, 'SERVICE_GAPS', 'seg 0') == Status.PASS
+  def test_one_copy_of_a_doubled_row_removed(self, c2k19_route, real_files):
+    # the 2018 logger doubled every fullHEVC row; a log where one row appears once was edited event by event
+    evs = c2k19_events(real_files)
+    i = next(i for i, e in enumerate(evs) if is_encode(e, 'fullHEVC') and e.narrowRoadEncodeIdx.segmentId == 600)
+    del evs[i]
+    replace_log(c2k19_route, evs)
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'ENCODE_CONTINUITY', 'seg 40 fcamera')
+    assert c.status == Status.WARN and c.evidence['exact_duplicates_dropped'] == N_FRAMES - 1
+    assert c.evidence['rows'] == N_FRAMES and f'{N_FRAMES - 1} of {N_FRAMES} rows logged twice' in c.summary
 
-  def test_qlog_preferred(self, tmp_path):
-    root = build(tmp_path / 'r', kinds=('rlog', 'qlog'))
-    a = run(root, prefer='qlog', no_video=True)
-    assert a.report.exit_code() == 0, [(c.check_id, c.scope, c.summary) for c in a.report.checks if c.status == Status.WARN]
-    assert {c.scope for c in find(a, 'START_SENTINEL')} == {f'seg {n} {k}' for n in range(3) for k in ('rlog', 'qlog')}
-    assert find(a, 'SERVICE_GAPS', 'seg 0')[0].evidence['log'] == 'qlog'
-    assert len(find(a, 'CROSS_SEG_GAP')) == 2
+  def test_event_logged_late_is_warn(self, c2k19_route, real_files):
+    # one real deviceState (1 Hz in this log: 60 in 60 s) restamped 0.2 s earlier: still after the previous deviceState, so its own order holds,
+    # but it now trails the services logged around it by 0.2 s, more than normal interleaving and less than the FAIL limit
+    evs = c2k19_events(real_files)
+    ds = [e for e in evs if e.which() == 'deviceState']
+    assert len(ds) == 60
+    gap = (ds[51].logMonoTime - ds[50].logMonoTime) / 1e9
+    assert gap > 0.3
+    ds[51].logMonoTime -= 200_000_000
+    replace_log(c2k19_route, evs)
+    c = one(run(c2k19_route, do_hash=False, no_video=True), 'MONO_ORDER', 'seg 40 rlog')
+    assert c.status == Status.WARN and c.evidence['service_backsteps'] == {}
+    assert c.evidence['cross_service_back_warn'] >= 1 and c.evidence['max_cross_service_back_s'] == pytest.approx(0.2, abs=0.02)
 
-  def test_suspend_divergence(self, tmp_path):
-    def mut(segs):
-      for n in (1, 2):
-        for e in segs[n]:
-          if e.which() == 'narrowRoadEncodeIdx':
-            e.logMonoTime = e.logMonoTime + 5_000_000_000   # BOOTTIME jumped ahead of MONOTONIC
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'SUSPEND_DIVERGENCE')[0]
-    assert c.status == Status.WARN and c.evidence['steps'][0]['step_s'] == pytest.approx(-5.0, abs=0.1)
-
-  def test_no_logs_and_no_gps(self, tmp_path):
-    root = build(tmp_path / 'r', spec=_spec(gps_hz=0.0001, n_segments=1))
-    a = run(root, no_video=True)
-    assert status(a, 'SUSPEND_DIVERGENCE') == Status.SKIP
-    assert 'no GNSS time' in find(a, 'INVENTORY')[0].summary
+  def test_splice_with_current_log_loses_the_exemption(self, c2k19_route, real_files):
+    # real 2021 selfdriveState events (drive A) restamped into the 2018 log: a mix of formats is not the 2018 format
+    evs = c2k19_events(real_files)
+    t0 = min(e.logMonoTime for e in evs)
+    sd = [e for e in realdata.ci_events('A', ['selfdrived']) if e.which() == 'selfdriveState'][:100]
+    s0 = sd[0].logMonoTime
+    for e in sd:
+      e.logMonoTime = e.logMonoTime - s0 + t0 + 1_000_000_000
+    evs = sorted(evs + sd, key=lambda e: e.logMonoTime)
+    replace_log(c2k19_route, evs)
+    a = run(c2k19_route, do_hash=False, no_video=True)
+    c = one(a, 'START_SENTINEL', 'seg 40 rlog')
+    assert c.status == Status.FAIL and c.evidence['current_only_services'] == ['selfdriveState']
 
 
-# ---------------------------------------------------------------- encode / video
+# ---------------------------------------------------------------- tampered copies of the real video
 
-class TestEncodeVideo:
-  def test_camera_drop_is_warn(self, tmp_path):
-    def mut(segs):
-      # the camera skipped 5 frames: frameId jumps, encoder counters stay continuous
-      enc = [e for e in segs[1] if e.which() == 'narrowRoadEncodeIdx']
-      f0 = enc[0].narrowRoadEncodeIdx.frameId
-      for e in enc:
-        if e.narrowRoadEncodeIdx.segmentId >= 40:
-          e.narrowRoadEncodeIdx.frameId = e.narrowRoadEncodeIdx.frameId + 5
-      fx.drop_events(segs, 1, lambda e: e.which() == 'narrowRoadCameraState' and f0 + 40 <= e.narrowRoadCameraState.frameId < f0 + 45)
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'ENCODE_CONTINUITY', 'seg 1 fcamera')[0]
-    assert c.status == Status.WARN and c.evidence['frame_id_missing'] == 5
+@pytest.mark.skipif(not HAVE_FFMPEG, reason='ffprobe not installed')
+class TestVideoTamper:
+  def test_truncated_video(self, c2k19_route):
+    realdata.truncate_file(os.path.join(seg_dir(c2k19_route), 'fcamera.hevc'), 0.5)
+    c = one(run(c2k19_route, do_hash=False), 'VIDEO_FRAME_COUNT', 'seg 40 fcamera')
+    # every GOP is 15 frames with one I picture, so bytes are spread evenly: about half the frames remain
+    assert c.status == Status.FAIL and 0.4 * N_FRAMES < c.evidence['n_frames'] < 0.6 * N_FRAMES
+    assert 'Power loss' in c.caveat
 
-  @needs_ffmpeg
-  def test_removed_encode_rows(self, tmp_path, hevc):
-    def mut(segs):
-      fx.drop_events(segs, 1, lambda e: e.which() == 'narrowRoadEncodeIdx' and 40 <= e.narrowRoadEncodeIdx.segmentId < 50)
-    a = run(build(tmp_path / 'r', hevc, mutate=mut))
-    c = find(a, 'ENCODE_CONTINUITY', 'seg 1 fcamera')[0]
-    assert c.status == Status.FAIL and c.evidence['segment_id_gaps'] == [[40, 49]] and c.evidence['encode_id_gaps']
-    assert len(c.evidence['missing_frames_seen_by_camera']) == 1
-    fc = find(a, 'VIDEO_FRAME_COUNT', 'seg 1 fcamera')[0]
-    assert fc.status == Status.FAIL and fc.evidence['n_frames'] == 100 and fc.evidence['encode_rows'] == 90
-    assert status(a, 'VIDEO_FRAME_COUNT', 'seg 0 fcamera') == Status.PASS
+  def test_frames_cut_from_bitstream(self, c2k19_route, real_files):
+    # access units 20-29 removed from the real HEVC bitstream without re-encoding: the next I picture moves from
+    # frame 30 to 20, breaking the encoder's fixed 15-frame interval
+    p = os.path.join(seg_dir(c2k19_route), 'fcamera.hevc')
+    vidx = frames.index_hevc(str(real_files('c2k19/fcamera')))
+    off = np.concatenate([[0], np.cumsum(vidx.frame_sizes)])
+    dat = open(p, 'rb').read()
+    open(p, 'wb').write(dat[:off[20]] + dat[off[30]:])
+    a = run(c2k19_route, do_hash=False, no_video=False)
+    c = one(a, 'VIDEO_FRAME_COUNT', 'seg 40 fcamera')
+    assert c.status == Status.FAIL and c.evidence['n_frames'] == N_FRAMES - 10
+    k = one(a, 'VIDEO_KEYFRAMES', 'seg 40 fcamera')
+    assert k.status == Status.WARN and k.evidence['keyframe_intervals'] == [5, 15]
 
-  @needs_ffmpeg
-  def test_reencoded_video(self, tmp_path, hevc):
-    root = build(tmp_path / 'r', hevc)
-    fx.make_hevc(os.path.join(seg_dir(root, 1), 'fcamera.hevc'), N_FRAMES, gop=10, size=VIDEO_SIZE)
-    a = run(root)
-    k = find(a, 'VIDEO_KEYFRAMES', 'seg 1 fcamera')[0]
-    assert k.status == Status.FAIL and k.evidence['only_in_file'] == [10, 30, 50, 70, 90]
-    s = find(a, 'VIDEO_SIZES', 'seg 1 fcamera')[0]
-    assert s.status == Status.FAIL and s.evidence['match_ratio'] < 0.5
-    assert status(a, 'VIDEO_SIZES', 'seg 0 fcamera') == Status.PASS
+  def test_reencoded_video(self, c2k19_route, real_files):
+    # the real video decoded and re-encoded with libx265 at a 30-frame keyframe interval: every frame is still there,
+    # so the frame count passes, but the EON encoder's fixed 15-frame interval is gone
+    p = os.path.join(seg_dir(c2k19_route), 'fcamera.hevc')
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'hevc', '-i', str(real_files('c2k19/fcamera')),
+                        '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'keyint=30:min-keyint=30:scenecut=0:log-level=error',
+                        '-f', 'hevc', p], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+      pytest.skip(f'ffmpeg has no libx265: {r.stderr[-200:]}')
+    a = run(c2k19_route, do_hash=False)
+    assert one(a, 'VIDEO_FRAME_COUNT', 'seg 40 fcamera').status == Status.PASS
+    k = one(a, 'VIDEO_KEYFRAMES', 'seg 40 fcamera')
+    # x265 places the keyframes 29-30 frames apart (its own GOP accounting); never at the EON's 15
+    assert k.status == Status.WARN and 15 not in k.evidence['keyframe_intervals'] and max(k.evidence['keyframe_intervals']) == 30
+    assert abs(k.evidence['file_keyframes'] - N_FRAMES // 30) <= 1
 
-  @needs_ffmpeg
-  def test_gop_and_resolution_mismatch_warn(self, tmp_path):
-    p = str(tmp_path / 'small.hevc')
-    fx.make_hevc(p, N_FRAMES, gop=25, size=(320, 240))
-    root = build(tmp_path / 'r', (p, frames.index_hevc(p)), spec=_spec(n_segments=1))
-    a = run(root)
-    assert status(a, 'VIDEO_KEYFRAMES') == Status.WARN
-    r = find(a, 'VIDEO_RESOLUTION')[0]
-    assert r.status == Status.WARN and r.evidence['expected'] == [1344, 760]
-
-  @needs_ffmpeg
-  def test_resolution_skip_for_unknown_sensor(self, tmp_path, hevc):
-    a = run(build(tmp_path / 'r', hevc, spec=_spec(n_segments=1, sensor='unknown', device_type='pc')))
-    assert status(a, 'VIDEO_RESOLUTION') == Status.SKIP
-
-  @needs_ffmpeg
-  @pytest.mark.parametrize('shift_ns, want', [(0, Status.PASS), (5_000_000, Status.FAIL)])
-  def test_qcamera_pts(self, tmp_path, shift_ns, want):
-    spec = _spec(n_segments=1)
-    ts = str(tmp_path / 'q.ts')
-    fx.make_ts(ts, N_FRAMES)
-    tsi = frames.index_ts(ts)
-
-    def mut(segs):
-      fx.encode_entries_for_video(tsi, segs, 0, 'qNarrowRoadEncodeIdx', spec)
-      q = [e for e in segs[0] if e.which() == 'qNarrowRoadEncodeIdx']
-      q[37].qNarrowRoadEncodeIdx.timestampEof = q[37].qNarrowRoadEncodeIdx.timestampEof + shift_ns
-    root = build(tmp_path / 'r', mutate=mut, spec=spec)
-    shutil.copy(ts, os.path.join(seg_dir(root, 0, spec), 'qcamera.ts'))
-    a = run(root)
-    c = find(a, 'QCAM_PTS', 'seg 0 qcamera')[0]
-    assert c.status == want
-    if want == Status.FAIL:
-      assert c.evidence['worst_index'] == 37 and c.evidence['max_err_us'] == pytest.approx(5000, abs=20)
-    assert status(a, 'VIDEO_KEYFRAMES', 'seg 0 qcamera') == Status.PASS
-    assert status(a, 'VIDEO_RESOLUTION', 'seg 0 qcamera') == Status.PASS
-    assert status(a, 'VIDEO_FRAME_COUNT', 'seg 0 qcamera') == Status.PASS
-
-  def test_no_video_skips(self, tmp_path):
-    a = run(build(tmp_path / 'r'), no_video=True, do_hash=False)
+  def test_no_video_flag(self, c2k19_route):
+    a = run(c2k19_route, do_hash=False, no_video=True)
     for cid in E.VIDEO_CHECKS:
-      assert status(a, cid) == Status.SKIP
-    assert all(i['sha256'] is None for i in a.report.inputs)
+      assert one(a, cid).status == Status.SKIP and one(a, cid).summary == '--no-video given'
 
 
-# ---------------------------------------------------------------- seal / privacy / CLI
+# ---------------------------------------------------------------- seal, verify, custody on the real files
 
-class TestSealCli:
-  def test_identifiers(self, tmp_path):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    data = open(os.path.join(root, E.MANIFEST)).read()
-    assert DONGLE not in data and 'SERIAL123456' not in data
-    assert DONGLE not in open(os.path.join(root, E.REPORT)).read()
-    man = json.loads(data)
-    salt = open(os.path.join(root, E.SALT), 'rb').read()
-    assert man['dongle_id_hash'] == ev.salted_hash(DONGLE, salt)
-    assert os.stat(os.path.join(root, E.SALT)).st_mode & 0o777 == 0o600
-    assert E.main(['verify', root]) == 0   # the salt and own outputs are not "extra" files
+@pytest.fixture(scope='module')
+def salt_file(tmp_path_factory):
+  return str(tmp_path_factory.mktemp('salt') / 'salt')
 
-    root2 = build(tmp_path / 'r2')
-    out = str(tmp_path / 'case')
-    assert seal(root2, '--no-video', '--include-identifiers', '--out', out) == 0
-    man2 = json.load(open(os.path.join(out, E.MANIFEST)))
-    assert man2['dongle_id'] == DONGLE and 'dongle_id_hash' not in man2
-    assert not os.path.exists(os.path.join(out, E.SALT))
-    assert man2['segments'][0]['dir'] == os.path.join('..', 'r2', f'{_spec().route_id}--0')
-    assert E.main(['verify', out]) == 0
 
-  def test_seal_twice(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    assert seal(root, '--no-video') == 64
+@pytest.fixture(scope='module')
+def sealed_master(_c2k19_master, tmp_path_factory, salt_file):
+  d = tmp_path_factory.mktemp('sealed') / 'case'
+  shutil.copytree(_c2k19_master, d)
+  assert seal(d, '--salt-file', salt_file) == 1   # exit 1: the true SEG_GAP WARN
+  return d
+
+
+@pytest.fixture
+def sealed(sealed_master, tmp_path):
+  d = tmp_path / 'case'
+  shutil.copytree(sealed_master, d)
+  return d
+
+
+def verify(d, capsys):
+  capsys.readouterr()
+  rc = E.main(['verify', str(d)])
+  return rc, capsys.readouterr().out
+
+
+class TestSealVerify:
+  def test_manifest(self, sealed):
+    man = json.loads((sealed / E.MANIFEST).read_text())
+    seg = man['segments'][0]
+    assert man['schema'] == E.MANIFEST_SCHEMA and man['route_id'] == '2018-08-02--08-34-47'
+    assert seg['seg_num'] == 40 and seg['events_parsed'] == {'rlog': N_EVENTS, 'qlog': None}
+    got = {f['role']: (f['sha256'], f['bytes']) for f in seg['files']}
+    # the manifest hashes must be the pinned SHA-256 of the real files
+    for role, key in (('rlog', 'c2k19/rlog'), ('fcamera', 'c2k19/fcamera')):
+      assert got[role] == (realdata.SOURCES[key].sha256, realdata.SOURCES[key].size)
+    assert man['integrity_summary']['START_SENTINEL'] == 'SKIP' and 'FAIL' not in man['integrity_summary'].values()
+    # no initData: the hashed dongle comes from the folder name, which the manifest must say
+    assert man['dongle_id_source'] == 'folder name (not in the logs)'
+
+  def test_failing_route_still_seals(self, c2k19_route, capsys):
+    # a route with a missing segment is still sealed as received, its FAIL recorded in the manifest
+    shutil.copytree(seg_dir(c2k19_route), seg_dir(c2k19_route, 42))
+    assert seal(c2k19_route, '--no-video') == 2
+    man = json.loads((c2k19_route / E.MANIFEST).read_text())
+    assert man['missing_segments'] == [41] and man['integrity_summary']['SEG_GAP'] == 'FAIL'
+    rc, out = verify(c2k19_route, capsys)
+    assert rc == 0 and '4 files in 2 segments checked' in out
+
+  def test_verify_clean(self, sealed, capsys):
+    rc, out = verify(sealed, capsys)
+    assert rc == 0 and 'VERIFIED' in out and '2 files in 1 segments checked' in out
+    assert 'self-asserted' in out
+
+  def test_sha256sum_compatible(self, sealed):
+    if shutil.which('sha256sum') is None:
+      pytest.skip('sha256sum not installed')
+    r = subprocess.run(['sha256sum', '-c', E.MANIFEST_SHA], cwd=sealed, capture_output=True, text=True, check=False)
+    assert r.returncode == 0 and 'OK' in r.stdout
+
+  def test_flipped_video_byte(self, sealed, capsys):
+    p = os.path.join(seg_dir(sealed), 'fcamera.hevc')
+    realdata.flip_byte(p, 12_345_678)
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MODIFIED: seg 40' in out and 'fcamera.hevc' in out
+
+  def test_deleted_renamed_and_extra_files(self, sealed, capsys):
+    d = seg_dir(sealed)
+    os.rename(os.path.join(d, 'rlog.bz2'), os.path.join(d, 'rlog.bz2.orig'))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MISSING: seg 40' in out and 'EXTRA: seg 40' in out and 'rlog.bz2.orig' in out
+
+  def test_renamed_segment_folder(self, sealed, capsys):
+    os.rename(seg_dir(sealed), seg_dir(sealed, 41))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MISSING: seg 40 directory' in out
+
+  def test_manifest_edit(self, sealed, capsys):
+    p = sealed / E.MANIFEST
+    p.write_text(p.read_text().replace('"operator":"analyst A"', '"operator":"analyst B"'))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MANIFEST CHANGED' in out and 'LEDGER: entry 0 manifest_sha256' in out
+
+  def test_manifest_and_digest_swapped_together(self, sealed, capsys):
+    # a forger who also rewrites MANIFEST.json.sha256 is still caught by the ledger's seal entry
+    p = sealed / E.MANIFEST
+    p.write_text(p.read_text().replace('"operator":"analyst A"', '"operator":"analyst B"'))
+    from openpilot.tools.osint.common import evidence as ev
+    (sealed / E.MANIFEST_SHA).write_text(f'{ev.sha256_file(str(p))}  {E.MANIFEST}\n')
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MANIFEST CHANGED' not in out and 'LEDGER: entry 0' in out
+
+  def test_report_edit(self, sealed, capsys):
+    p = sealed / E.REPORT
+    r = json.loads(p.read_text())
+    r['checks'][0]['status'] = 'PASS'
+    p.write_text(json.dumps(r))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and f'MODIFIED: {E.REPORT}' in out
+
+  def test_report_time_edit(self, sealed, capsys):
+    p = sealed / E.REPORT
+    r = json.loads(p.read_text())
+    r['generated_utc'] = '2018-08-02T17:00:00Z'
+    p.write_text(json.dumps(r))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'generated_utc' in out
+
+  def test_ledger_edit(self, sealed, capsys):
+    p = sealed / E.CUSTODY
+    p.write_text(p.read_text().replace('analyst A', 'analyst B'))
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'LEDGER BROKEN' in out
+
+  def test_malformed_manifest_and_ledger(self, sealed, capsys):
+    (sealed / E.MANIFEST).write_text('{"segments": 5}')
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MANIFEST MALFORMED' in out
+    (sealed / E.MANIFEST).write_bytes(b'\xff\xfe')
+    rc, out = verify(sealed, capsys)
+    assert rc == 2 and 'MANIFEST UNREADABLE' in out
+
+  def test_custody_log(self, sealed, capsys):
+    rlog = os.path.join(seg_dir(sealed), 'rlog.bz2')
+    assert E.main(['log', str(sealed), '--operator', 'analyst B', '--action', 'copied to case drive', '--inputs', rlog,
+                   '--note', 'second copy']) == 0
+    rc, out = verify(sealed, capsys)
+    assert rc == 0 and 'ledger: 2 entries, chain intact' in out and 'analyst B: copied to case drive second copy' in out
+    led = [json.loads(x) for x in (sealed / E.CUSTODY).read_text().splitlines()]
+    assert led[1]['inputs'][0]['sha256'] == realdata.SOURCES['c2k19/rlog'].sha256
+
+  def test_log_refuses_unsealed_or_unreadable(self, sealed, c2k19_route, capsys):
+    assert E.main(['log', str(c2k19_route), '--operator', 'x', '--action', 'y']) == E.EX_USAGE
+    (sealed / E.CUSTODY).write_bytes(b'\xff\xfe not json')
+    assert E.main(['log', str(sealed), '--operator', 'x', '--action', 'y']) == E.EX_USAGE
+
+  def test_seal_twice_refused(self, sealed, capsys):
+    assert seal(sealed) == E.EX_USAGE
     assert 'already exists' in capsys.readouterr().err
 
-  def test_deterministic(self, tmp_path):
-    salt = str(tmp_path / 'salt')
-    mans = []
-    for i, (case, op) in enumerate((('A', 'one'), ('B', 'two'))):
-      root = build(tmp_path / f'copy{i}')
-      assert E.main(['seal', root, '--case', case, '--operator', op, '--salt-file', salt, '--no-video']) == 0
-      m = json.load(open(os.path.join(root, E.MANIFEST)))
-      for k in ('sealed_utc', 'operator', 'case_id'):
-        m.pop(k)
-      mans.append(m)
-    assert mans[0] == mans[1]
+  def test_deterministic(self, sealed_master, c2k19_route, salt_file):
+    # the same real files sealed again (another copy, same salt) give the same report digest and file hashes
+    assert seal(c2k19_route, '--salt-file', salt_file) == 1
+    m1 = json.loads((sealed_master / E.MANIFEST).read_text())
+    m2 = json.loads((c2k19_route / E.MANIFEST).read_text())
+    for k in ('report_sha256', 'segments', 'integrity_summary', 'dongle_id_hash'):
+      assert m1[k] == m2[k], k
 
-  def test_sha256sum_compatible(self, tmp_path):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    digest = hashlib.sha256(open(os.path.join(root, E.MANIFEST), 'rb').read()).hexdigest()
-    assert open(os.path.join(root, E.MANIFEST_SHA)).read().split()[0] == digest
 
-  def test_seal_failing_route_still_seals(self, tmp_path):
-    root = build(tmp_path / 'r')
-    shutil.rmtree(seg_dir(root, 1))
-    assert seal(root, '--no-video') == 2
-    man = json.load(open(os.path.join(root, E.MANIFEST)))
-    assert man['missing_segments'] == [1] and man['integrity_summary']['SEG_GAP'] == 'FAIL'
-    assert E.main(['verify', root]) == 0
+# ---------------------------------------------------------------- identifiers and privacy
 
-  def test_connect_layout(self, tmp_path):
-    spec = _spec(n_segments=2)
-    src = build(tmp_path / 'src', spec=spec)
-    dst = tmp_path / 'connect'
-    for n in range(2):
-      shutil.copytree(seg_dir(src, n, spec), dst / f'{DONGLE}|{spec.route_id}--{n}')
-    a = run(dst, no_video=True)
-    assert a.report.exit_code() == 0
+class TestPrivacy:
+  def test_dongle_hashed_from_folder_name(self, sealed_master, capsys):
+    # no initData in the 2018 log: the dongle id exists only in the connect folder name, and is still hashed
+    man = (sealed_master / E.MANIFEST).read_text()
+    m = json.loads(man)
+    assert 'dongle_id' not in m and len(m['dongle_id_hash']) == 64 and m['dongle_id_hash'] != C2K19_DONGLE
+    # the only occurrences are the relative paths of the evidence files themselves
+    assert man.count(C2K19_DONGLE) == man.count(f'{C2K19_DONGLE}|')
+
+  def test_seal_warns_about_identifier_in_folder_names(self, c2k19_route, capsys):
+    assert seal(c2k19_route) == 1
+    assert 'device identifier(s) appear in file or folder names' in capsys.readouterr().err
+
+  def test_device_layout_copy_carries_no_dongle(self, c2k19_route, capsys):
+    os.rename(seg_dir(c2k19_route), os.path.join(c2k19_route, '2018-08-02--08-34-47--40'))
+    assert seal(c2k19_route) == 1
+    assert 'device identifier' not in capsys.readouterr().err
+    for f in (E.MANIFEST, E.REPORT, E.CUSTODY):
+      assert C2K19_DONGLE not in (c2k19_route / f).read_text()
+    assert json.loads((c2k19_route / E.MANIFEST).read_text())['dongle_id_hash'] is None
+
+  def test_include_identifiers(self, c2k19_route):
+    assert seal(c2k19_route, '--include-identifiers') == 1
+    m = json.loads((c2k19_route / E.MANIFEST).read_text())
+    assert m['dongle_id'] == C2K19_DONGLE and 'dongle_id_hash' not in m
+    assert not (c2k19_route / E.SALT).exists()
+
+  def test_report_has_no_local_paths(self, sealed_master):
+    rep = (sealed_master / E.REPORT).read_text()
+    assert str(sealed_master) not in rep and os.path.realpath(sealed_master) not in rep
+
+  def test_scrub_path(self):
+    p = '/home/someone/case/seg/fcamera.hevc'
+    assert E._scrub_path(f'cannot open {p}: bad', p) == 'cannot open fcamera.hevc: bad'
+
+
+# ---------------------------------------------------------------- CLI
+
+class TestCli:
+  def test_inventory_outputs(self, c2k19_route, tmp_path, capsys):
+    j, md = tmp_path / 'r.json', tmp_path / 'r.md'
+    rc = E.main(['inventory', str(c2k19_route), '--json', str(j), '--md', str(md), '--no-hash'])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert 'START_SENTINEL' in out and '2018 log format: no sentinels' in out
+    r = json.loads(j.read_text())
+    assert r['counts']['FAIL'] == 0 and r['params']['hashed'] is False and r['inputs'][0]['sha256'] is None
+    assert r['params']['thresholds'] == E.THRESHOLDS
+    assert '2018 log format' in md.read_text()
+    # inventory is read-only: nothing was written into the evidence
+    assert sorted(os.listdir(seg_dir(c2k19_route))) == ['fcamera.hevc', 'rlog.bz2']
+
+  def test_inventory_exit_code_fail(self, c2k19_route):
+    realdata.truncate_file(os.path.join(seg_dir(c2k19_route), 'fcamera.hevc'), 0.5)
+    assert E.main(['inventory', str(c2k19_route), '--no-hash']) == 2
+
+  def test_inventory_never_writes_into_evidence(self, c2k19_route, capsys):
+    for out in (os.path.join(seg_dir(c2k19_route), 'r.json'), os.path.join(seg_dir(c2k19_route), 'rlog.bz2')):
+      assert E.main(['inventory', str(c2k19_route), '--json', out]) == E.EX_USAGE
+    assert E.main(['inventory', str(c2k19_route), '--md', str(c2k19_route / 'nope' / 'r.md')]) == E.EX_USAGE
+    assert sorted(os.listdir(seg_dir(c2k19_route))) == ['fcamera.hevc', 'rlog.bz2']
 
   def test_usage_errors(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    assert E.main([]) == 64
-    assert E.main(['inventory']) == 64
-    assert E.main(['seal', root, '--operator', 'x']) == 64          # --case missing
-    assert E.main(['inventory', str(tmp_path / 'nope')]) == 64
-    assert E.main(['inventory', str(tmp_path / 'r'), '--route', 'ffffffff--0000000000']) == 64
-    assert E.main(['log', root, '--operator', 'x', '--action', 'y']) == 64   # not sealed
-    assert E.main(['verify', str(tmp_path / 'nope')]) == 64
-    os.makedirs(tmp_path / 'empty')
-    assert E.main(['verify', str(tmp_path / 'empty')]) == 2
+    assert E.main(['inventory', str(tmp_path / 'missing')]) == E.EX_USAGE
+    assert E.main(['bogus']) == E.EX_USAGE
+    assert E.main(['seal', str(tmp_path)]) == E.EX_USAGE          # --case and --operator required
+    assert E.main(['verify', str(tmp_path / 'missing')]) == E.EX_USAGE
+    rc = E.main(['verify', str(tmp_path)])
+    assert rc == 2 and 'folder not sealed' in capsys.readouterr().out
 
-  def test_several_routes_need_route_flag(self, tmp_path):
-    root = tmp_path / 'multi'
-    build(root, spec=_spec(n_segments=1))
-    build(root, spec=_spec(n_segments=1, route_id='0000002b--abcdef1234'))
-    assert E.main(['inventory', str(root), '--no-video']) == 64
-    assert E.main(['inventory', str(root), '--no-video', '--route', '0000002b--abcdef1234']) == 0
+  def test_several_routes_need_route_flag(self, c2k19_route, _ci_masters, capsys):
+    shutil.copytree(_ci_masters['A'], c2k19_route, dirs_exist_ok=True)
+    assert E.main(['inventory', str(c2k19_route), '--no-hash', '--no-video']) == E.EX_USAGE
+    assert 'route' in capsys.readouterr().err
+    assert E.main(['inventory', str(c2k19_route), '--route', '2018-08-02--08-34-47', '--no-hash', '--no-video']) == 1
 
-
-# ---------------------------------------------------------------- regressions (adversarial review)
-
-class TestReviewRegressions:
-  def test_empty_log_is_not_complete(self, tmp_path):
-    root = build(tmp_path / 'r')
-    open(os.path.join(seg_dir(root, 0), 'rlog.zst'), 'wb').close()
-    a = run(root, no_video=True)
-    c = find(a, 'LOG_TRUNCATED', 'seg 0 rlog')[0]
-    assert c.status == Status.FAIL and 'empty' in c.summary
-
-  def test_segment_without_any_log(self, tmp_path):
-    root = build(tmp_path / 'r')
-    d = seg_dir(root, 1)
-    os.remove(os.path.join(d, 'rlog.zst'))
-    open(os.path.join(d, 'fcamera.hevc'), 'wb').write(b'\x00\x00\x00\x01')
-    a = run(root, no_video=True)
-    c = find(a, 'LOG_TRUNCATED', 'seg 1')
-    assert c and c[0].status == Status.FAIL and 'no rlog or qlog' in c[0].summary
-
-  @pytest.mark.parametrize('lag_s, want', [(0.15, Status.PASS), (2.0, Status.WARN)])
-  def test_encode_idx_queued_at_rotation(self, tmp_path, lag_s, want):
-    # loggerd re-emits EncodeIdx with encoderd's logMonoTime and queues them across rotation:
-    # they trail other services at a segment start without being out of order themselves
-    def mut(segs):
-      enc = [e for e in segs[1] if e.which() == 'narrowRoadEncodeIdx']
-      for e in enc[:3]:
-        e.logMonoTime = e.logMonoTime - int(lag_s * 1e9)
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'MONO_ORDER', 'seg 1 rlog')[0]
-    assert c.status == want, c.summary
-    assert c.evidence['encode_idx_max_lag_s'] == pytest.approx(lag_s, abs=0.06)
-    assert c.evidence['cross_service_back_warn'] == 0
-
-  def test_encode_idx_out_of_order_still_fails(self, tmp_path):
-    def mut(segs):
-      enc = [e for e in segs[1] if e.which() == 'narrowRoadEncodeIdx']
-      enc[10].logMonoTime, enc[30].logMonoTime = enc[30].logMonoTime, enc[10].logMonoTime
-    a = run(build(tmp_path / 'r', mutate=mut), no_video=True)
-    c = find(a, 'MONO_ORDER', 'seg 1 rlog')[0]
-    assert c.status == Status.FAIL and 'narrowRoadEncodeIdx' in c.evidence['service_backsteps']
-
-  def test_route_start_keyframe_drop_is_warn(self, tmp_path):
-    def drop(segs, n):
-      fx.drop_events(segs, n, lambda e: e.which() == 'narrowRoadEncodeIdx' and e.narrowRoadEncodeIdx.segmentId < 20)
-
-    a = run(build(tmp_path / 'a', mutate=lambda s: drop(s, 0)), no_video=True)
-    c = find(a, 'ENCODE_CONTINUITY', 'seg 0 fcamera')[0]
-    assert c.status == Status.WARN and c.evidence['route_start_skipped_segment_ids'] == [0, 19]
-    # the same gap at the start of a later segment needs explanation
-    a = run(build(tmp_path / 'b', mutate=lambda s: drop(s, 1)), no_video=True)
-    assert status(a, 'ENCODE_CONTINUITY', 'seg 1 fcamera') == Status.FAIL
-
-  def test_last_segment_continues(self, tmp_path):
-    root = build(tmp_path / 'r')
-    shutil.rmtree(seg_dir(root, 2))
-    a = run(root, no_video=True)
-    c = find(a, 'SEG_GAP')[0]
-    assert c.status == Status.WARN and c.evidence['route_continues_after'] == 1
-    assert status(a, 'SEG_DURATION', 'seg 1') == Status.PASS   # not treated as the final, possibly short, segment
-    # interior gap plus a continued tail: still FAIL, and the summary says both
-    root = build(tmp_path / 'r2', spec=_spec(n_segments=4))
-    shutil.rmtree(seg_dir(root, 1))
-    shutil.rmtree(seg_dir(root, 3))
-    c = find(run(root, no_video=True), 'SEG_GAP')[0]
-    assert c.status == Status.FAIL and 'later segments' in c.summary and 'preserved' in c.caveat
-
-  def test_km_ignores_parked_jitter_and_outages(self, tmp_path):
-    a = run(build(tmp_path / 'parked', spec=_spec(speed_mps=0.0, gps_noise_m=2.0)), no_video=True)
-    inv = find(a, 'INVENTORY')[0].evidence
-    assert inv['km_usable_gps'] == 0.0 and inv['km_steps_excluded']['parked'] > 100
-
-    def mut(segs):
-      fx.drop_events(segs, 1, lambda e: e.which() == 'gpsLocationExternal')
-    exact = _spec(gps_noise_m=0.0)
-    a = run(build(tmp_path / 'full', spec=exact), no_video=True)
-    # 10 m/s, fixes every 0.1 s over 15 s: 149 steps of 1 m
-    assert find(a, 'INVENTORY')[0].evidence['km_usable_gps'] == pytest.approx(0.149, abs=0.002)
-    a = run(build(tmp_path / 'outage', mutate=mut, spec=exact), no_video=True)
-    inv = find(a, 'INVENTORY')[0].evidence
-    # seg 1 (5 s) has no fixes: the 5.1 s straight line across the outage is not counted
-    assert inv['km_steps_excluded']['outage'] == 1
-    assert inv['km_usable_gps'] == pytest.approx(0.098, abs=0.002)
-
-  def test_qcam_pts_wrap(self, tmp_path, monkeypatch):
-    spec = _spec(n_segments=1)
-    n = N_FRAMES
-    wrap_ticks = 1 << 33
-    base = wrap_ticks - round(2.5 * 90000)   # pts wraps 2.5 s into the segment
-    # rows: timestampEof = t0 + k/20 s + 10 ms
-    pts = [round(((base + round(k * 0.05 * 90000)) % wrap_ticks) / 90000 * 1e6) for k in range(n)]
-    vidx = frames.VideoIndex('qcamera.ts', 'h264-ts', n, keyframes=list(range(0, n, 15)), frame_sizes=[1000] * n,
-                             width=526, height=330, pts_us=pts)
-
-    def mut(segs):
-      fx.encode_entries_for_video(vidx, segs, 0, 'qNarrowRoadEncodeIdx', spec)
-    root = build(tmp_path / 'r', mutate=mut, spec=spec)
-    open(os.path.join(seg_dir(root, 0, spec), 'qcamera.ts'), 'wb').write(b'x')
-    monkeypatch.setattr(E.frames, 'index_ts', lambda p: vidx)
-    a = run(root)
-    c = find(a, 'QCAM_PTS', 'seg 0 qcamera')[0]
-    assert c.status == Status.PASS and c.evidence['max_err_us'] < 20
-
-  def test_unknown_video_size_skips_resolution(self, tmp_path, monkeypatch):
-    vidx = frames.VideoIndex('fcamera.hevc', 'hevc', N_FRAMES, keyframes=list(range(0, N_FRAMES, 20)), frame_sizes=[1000] * N_FRAMES)
-
-    def mut(segs):
-      fx.encode_entries_for_video(vidx, segs, 0, spec=_spec(n_segments=1))
-    root = build(tmp_path / 'r', mutate=mut, spec=_spec(n_segments=1))
-    open(os.path.join(seg_dir(root, 0), 'fcamera.hevc'), 'wb').write(b'x')
-    monkeypatch.setattr(E.frames, 'index_hevc', lambda p: vidx)
-    a = run(root)
-    assert status(a, 'VIDEO_RESOLUTION', 'seg 0 fcamera') == Status.SKIP
-    assert status(a, 'VIDEO_FRAME_COUNT', 'seg 0 fcamera') == Status.PASS
-
-  def test_scrub_path(self, tmp_path):
-    p = str(tmp_path / 'home' / 'someone' / 'qcamera.ts')
-    assert E._scrub_path(f'{p}: Invalid data found', p) == 'qcamera.ts: Invalid data found'
-    assert E._scrub_path(None, p) is None
-
-  def test_report_time_and_ledger_outputs_bound(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    rp = os.path.join(root, E.REPORT)
-    d = json.load(open(rp))
-    d['generated_utc'] = '2001-01-01T00:00:00Z'
-    with open(rp, 'w') as f:
-      json.dump(d, f, indent=1, sort_keys=True)
-      f.write('\n')
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    out = capsys.readouterr().out
-    assert 'generated_utc' in out and f'entry 0 recorded {E.REPORT}' in out
-
-  def test_malformed_manifest_does_not_crash(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    mp = os.path.join(root, E.MANIFEST)
-    man = json.load(open(mp))
-    man['segments'][0]['files'][0] = {'role': 'rlog'}
-    man['segments'][1] = 'junk'
-    ev.write_canonical(mp, man)
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 2
-    assert 'MANIFEST MALFORMED' in capsys.readouterr().out
-    with open(mp, 'w') as f:
-      f.write('[1, 2]\n')
-    assert E.main(['verify', root]) == 2
-
-  def test_unreadable_ledger(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    with open(os.path.join(root, E.CUSTODY), 'w') as f:
-      f.write('not json\n')
-    assert seal(root, '--no-video') == 64
-    os.remove(os.path.join(root, E.CUSTODY))
-    assert seal(root, '--no-video') == 0
-    with open(os.path.join(root, E.CUSTODY), 'a') as f:
-      f.write('{broken\n')
-    assert E.main(['log', root, '--operator', 'x', '--action', 'y']) == 64
-    assert 'cannot be read' in capsys.readouterr().err
-
-  def test_inventory_never_writes_into_evidence(self, tmp_path):
-    root = build(tmp_path / 'r')
-    assert E.main(['inventory', root, '--no-video', '--json', os.path.join(seg_dir(root, 0), 'inv.json')]) == 64
-    assert E.main(['inventory', root, '--no-video', '--md', str(tmp_path / 'nope' / 'inv.md')]) == 64
-    assert not os.path.exists(os.path.join(seg_dir(root, 0), 'inv.json'))
-    assert E.main(['inventory', root, '--no-video', '--json', str(tmp_path / 'inv.json')]) == 0
-
-  def test_verify_says_sealing_time_is_self_asserted(self, tmp_path, capsys):
-    root = build(tmp_path / 'r')
-    assert seal(root, '--no-video') == 0
-    capsys.readouterr()
-    assert E.main(['verify', root]) == 0
-    assert 'self-asserted' in capsys.readouterr().out
+  def test_cli_subprocess(self, _c2k19_master):
+    env = {**os.environ}
+    r = subprocess.run([sys.executable, E.__file__, 'inventory', str(_c2k19_master), '--no-hash', '--no-video'],
+                       capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 1, r.stderr
+    assert 'INVENTORY' in r.stdout

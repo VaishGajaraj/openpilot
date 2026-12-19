@@ -1,11 +1,21 @@
 """Per-source GPS normalization.
 
-openpilot logs GPS from two very different producers:
+openpilot logs GPS from several producers:
 - ublox (gpsLocationExternal, system/ubloxd): horizontalAccuracy is metres, flags bit 0 is gnssFixOK.
 - qcomdiag (gpsLocation, system/qcomgpsd): horizontalAccuracy is often 0 (unknown, NOT perfect),
   verticalAccuracy is a VDOP rather than metres, satelliteCount is not populated, and
   bearingAccuracyDeg >= 180 means "unknown".
-normalize() turns both into one GpsFix with None where a value is unknown.
+- android (gpsLocation on 2018-era EON logs): the phone's location API at 1 Hz, horizontalAccuracy in
+  metres, UTC rounded to whole seconds, and flags are Android Location HAS_* bits, not a fix status.
+normalize() turns all of them into one GpsFix with None where a value is unknown.
+
+Fix status. Before about 2019 ubloxd logged neither hasFix nor flags (comma2k19, August 2018: 579 u-blox
+fixes, every one with hasFix=False and flags=0, at 0.27 m accuracy). A stream that never sets its fix flag
+is judged by evidence instead (apply_fix_evidence): a non-zero position, a plausible horizontal and vertical
+accuracy, at least 4 satellites when the count is logged, and agreement with neighbouring fixes. Each fix
+records which basis was used (fix_basis 'flag' or 'evidence'). A stream that sets the flag even once keeps
+the flag: real receivers emit plausible-looking no-fix positions (drive B: 3 satellites, 9-34 m horizontal
+accuracy, ~255 m vertical accuracy, hasFix False) that only the flag or the accuracies reveal.
 """
 import bisect
 from dataclasses import dataclass, replace
@@ -16,7 +26,14 @@ MAX_H_ACC_M = 50.0
 MAX_JUMP_MPS = 90.0
 UBLOX_LATENCY_S = 0.2
 QCOM_UTC_UNCERTAINTY_S = 1.0
+ANDROID_UTC_UNCERTAINTY_S = 1.0  # Android location UTC is rounded to whole seconds
 MIN_COURSE_SPEED = 3.0
+# evidence of a fix when the receiver's fix flag was not logged (see the module docstring)
+EVIDENCE_MAX_H_ACC_M = 100.0   # u-blox reports ~4.3e6 m without a fix; first real fixes are 10-85 m
+EVIDENCE_MAX_V_ACC_M = 100.0   # u-blox 2D / no-fix solutions report ~255 m vertical accuracy
+EVIDENCE_MIN_SATS = 4          # a 3D fix needs 4 satellites; 0 means the count was not logged
+EVIDENCE_NEIGHBOUR_S = 5.0     # neighbours within this time are used for the consistency test
+SOURCES_WITHOUT_FIX_FLAG = ('android',)
 
 
 @dataclass(frozen=True)
@@ -35,6 +52,8 @@ class GpsFix:
   has_fix: bool
   service: str
   sats: int | None
+  v_acc_m: float | None = None
+  fix_basis: str = 'flag'   # 'flag': receiver fix flag; 'evidence': flag not logged, judged by apply_fix_evidence
 
 
 def normalize(service: str, mono_ns: int, g) -> GpsFix:
@@ -44,22 +63,86 @@ def normalize(service: str, mono_ns: int, g) -> GpsFix:
   utc = utc_ms if utc_ms > 0 else None
   bacc = float(g.bearingAccuracyDeg)
   sacc = float(g.speedAccuracy)
+  va = float(g.verticalAccuracy)
+  basis = 'flag'
   if source == 'qcomdiag':
     has_fix = bool(g.hasFix)
     h_acc = None
     sats = None
+    v_acc = None  # a VDOP, not metres
     course_acc = None if (bacc >= 180.0 or bacc <= 0) else bacc
   else:
-    has_fix = bool(g.hasFix) or bool(int(g.flags) & 1)
     ha = float(g.horizontalAccuracy)
     h_acc = ha if ha > 0 else None
-    sats = int(g.satelliteCount)
+    sc = int(g.satelliteCount)
+    sats = sc if sc > 0 else None
+    v_acc = va if va > 0 else None
     course_acc = bacc if bacc > 0 else None
-  return GpsFix(
+    if source in SOURCES_WITHOUT_FIX_FLAG:
+      has_fix, basis = False, 'evidence'
+    else:
+      has_fix = bool(g.hasFix) or bool(int(g.flags) & 1)
+  f = GpsFix(
     mono_s=mono_ns / 1e9, lat=float(g.latitude), lon=float(g.longitude), alt_ellipsoid_m=float(g.altitude),
     speed=float(g.speed), course_deg=float(g.bearingDeg) % 360.0, course_acc_deg=course_acc, h_acc_m=h_acc,
     speed_acc=sacc if sacc > 0 else None, utc_ms=utc, source=source, has_fix=has_fix, service=service, sats=sats,
+    v_acc_m=v_acc, fix_basis=basis,
   )
+  if basis == 'evidence':
+    f = replace(f, has_fix=fix_evidence(f))
+  return f
+
+
+def fix_evidence(f: GpsFix) -> bool:
+  """Whether a fix looks like a real position fix by its own values alone (used when the fix flag was not logged)."""
+  if (f.lat == 0 and f.lon == 0) or not (-90 <= f.lat <= 90 and -180 <= f.lon <= 180):
+    return False
+  if f.h_acc_m is None or f.h_acc_m > EVIDENCE_MAX_H_ACC_M:
+    return False
+  if f.v_acc_m is not None and f.v_acc_m > EVIDENCE_MAX_V_ACC_M:
+    return False
+  return f.sats is None or f.sats >= EVIDENCE_MIN_SATS
+
+
+def fix_flag_logged(fixes) -> bool:
+  """True if the stream ever sets its receiver fix flag (then the flag, not evidence, decides)."""
+  return any(f.has_fix for f in fixes if f.fix_basis == 'flag')
+
+
+def apply_fix_evidence(fixes: list[GpsFix], max_jump_mps: float = MAX_JUMP_MPS) -> list[GpsFix]:
+  """Fixes of ONE stream (one service, sorted by mono_s), with has_fix decided by evidence if the stream never logged
+  its fix flag; returned unchanged otherwise. qcomdiag always logs hasFix and is never re-judged.
+
+  Evidence: fix_evidence() on the fix itself, then agreement with neighbours: a candidate whose every candidate
+  neighbour within EVIDENCE_NEIGHBOUR_S implies a speed above max_jump_mps is rejected."""
+  if not fixes or fix_flag_logged(fixes) or all(f.source == 'qcomdiag' for f in fixes):
+    return list(fixes)
+  cand = [fix_evidence(f) for f in fixes]
+  idx = [i for i, ok in enumerate(cand) if ok]
+  out = [replace(f, has_fix=False, fix_basis='evidence') for f in fixes]
+  for k, i in enumerate(idx):
+    f = fixes[i]
+    nbrs = [fixes[j] for j in (idx[k - 1] if k > 0 else None, idx[k + 1] if k + 1 < len(idx) else None)
+            if j is not None and abs(fixes[j].mono_s - f.mono_s) <= EVIDENCE_NEIGHBOUR_S]
+    if not nbrs or any(_agrees(n, f, max_jump_mps) for n in nbrs):
+      out[i] = replace(out[i], has_fix=True)
+  return out
+
+
+def _agrees(a: GpsFix, b: GpsFix, max_jump_mps: float) -> bool:
+  dt = abs(a.mono_s - b.mono_s)
+  return dt < 0.05 or geo.haversine_m(a.lat, a.lon, b.lat, b.lon) / dt <= max_jump_mps
+
+
+def choose_service(by_service: dict[str, list[GpsFix]]) -> str | None:
+  """The GPS service with the most fixes judged as fixes (after apply_fix_evidence); ties go to gpsLocationExternal."""
+  best, best_n = None, -1
+  for svc in ('gpsLocationExternal', 'gpsLocation'):
+    fx = by_service.get(svc) or []
+    n = sum(1 for f in fx if f.has_fix)
+    if fx and n > best_n:
+      best, best_n = svc, n
+  return best
 
 
 def usable(f: GpsFix, max_h_acc: float = MAX_H_ACC_M) -> bool:

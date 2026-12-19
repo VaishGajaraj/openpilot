@@ -49,42 +49,48 @@ checks get weaker or are skipped on qlog-only data, and the tools say so in thei
 
 ## Walkthrough
 
-To try it without a device, generate a synthetic three-minute drive first:
+To try it without a device, download a real recording: one minute of a 2018 drive in San
+Francisco from the public [comma2k19](https://github.com/commaai/comma2k19) dataset (MIT,
+about 45 MB; the download is pinned by SHA-256):
 
 ```bash
-python -c "from openpilot.tools.osint.common import fixtures; fixtures.write_route('demo', fixtures.DriveSpec(n_segments=3, seg_len_s=60))"
+python -c "from openpilot.tools.osint.common import realdata; realdata.comma2k19_route('drive')"
 T=openpilot/tools/osint
 ```
+
+The commands below were run on that recording. Expected results: `evidence.py inventory`
+exits 1 (WARN) only because the route starts at segment 40; the time fit uses 579 u-blox fixes
+(±0.20 s); and frame `40:600` is at 37.7257,-122.4721, with the camera heading 2° (north).
 
 1. **Seal it as soon as it's copied**, then send the printed manifest digest to someone you
    trust (email, a public post). The digest they hold is what fixes the files in time.
    ```bash
-   $T/evidence.py seal demo --case CASE-001 --operator "your name" --out case001
+   $T/evidence.py seal drive --case CASE-001 --operator "your name" --out case001
    $T/evidence.py verify case001          # anyone can re-check later
    ```
-2. **Read the integrity report** (`evidence.py inventory demo`): missing segments,
+2. **Read the integrity report** (`evidence.py inventory drive`): missing segments,
    truncated logs, gaps in the video frame counters, clock jumps.
 3. **Fit the time**: GNSS time becomes the reference, and the device clock is checked against it.
    ```bash
-   $T/chrono.py fit demo -o timebase.json --frames frames.csv
+   $T/chrono.py fit drive -o timebase.json --frames frames.csv
    ```
 4. **Check the GPS track** against wheel speed, visual odometry and the gyro:
    ```bash
-   $T/consistency.py demo -o consistency.json --geojson flags.geojson
+   $T/consistency.py drive -o consistency.json --geojson flags.geojson
    ```
 5. **Put it on the map** and compare with satellite imagery in Google Earth Pro or QGIS:
    ```bash
-   $T/geolocate.py track demo -o track --format gpx,kml,geojson
-   $T/geolocate.py frame demo --frame 1:600 -o frame_1_600     # camera position, heading and view cone
+   $T/geolocate.py track drive -o track --format gpx,kml,geojson
+   $T/geolocate.py frame drive --frame 40:600 -o frame_40_600     # camera position, heading and view cone
    ```
 6. **Test the time against shadows** visible in the footage:
    ```bash
-   $T/chrono.py sun demo --frame 1:600
+   $T/chrono.py sun drive --frame 40:600
    $T/chrono.py shadow-solve --lat 34 --lon -118 --date 2024-06-21 --shadow-az 45
    ```
 7. **Make a publishable copy**, and keep the sealed original private:
    ```bash
-   $T/redact.py logs demo public_copy --seed "$(openssl rand -hex 16)" --level public
+   $T/redact.py logs drive public_copy --seed "$(openssl rand -hex 16)" --level public
    $T/redact.py geo track.geojson --out-dir public_maps --trim-m 500
    ```
    Store the seed privately. `redact.py verify-lineage` uses it to show that a published copy
@@ -185,7 +191,7 @@ structural checks, and a careful GNSS spoofer can pass the consistency checks.
 | `report` | Uniform PASS/WARN/FAIL/SKIP/INFO checks with thresholds and caveats; JSON, Markdown and console output. |
 | `export` | GeoJSON, GPX 1.1, KML (gx:Track, PhotoOverlay) and CSV writers that refuse to write device identifiers. |
 | `privacy` | The single list of sensitive params, commands, kernel args and services. |
-| `fixtures` | Synthetic drives (real capnp events) and fault injection for tests. |
+| `realdata` | Pinned, hash-checked public recordings (comma2k19, comma CI drives, model replay) and helpers that edit copies of them the way a forger would, for tests. |
 
 ## Tests
 
@@ -193,9 +199,17 @@ structural checks, and a careful GNSS spoofer can pass the consistency checks.
 pytest openpilot/tools/osint/tests openpilot/tools/road_passability
 ```
 
-Video tests need `ffmpeg`/`ffprobe` with libx264 and libx265 and are skipped otherwise. All
-tests use synthetic drives. **No tool has yet been run on a real device recording**, so
-expect threshold tuning on real data.
+Tests use **only real recordings**: comma2k19 (2018, legacy log format) and two 2021
+San Diego drives and a model replay from commaai/ci-artifacts. Each file is pinned by commit
+and SHA-256 and cached in `$OSINT_REALDATA_DIR` (default `~/.cache/openpilot/osint_realdata`).
+Tamper tests edit copies of those recordings. Without network access the tests are skipped;
+set `OSINT_REQUIRE_REALDATA=1` to make that a failure instead. Video tests need `ffmpeg` and
+`ffprobe`.
+
+Running on real data found and fixed bugs that synthetic tests had hidden: 2018 u-blox fixes
+never set `hasFix` and were all discarded, and genuine 2018 logs raised false tampering FAILs
+(duplicated EncodeIdx entries, no init sentinel). Thresholds are still calibrated on only a
+few drives.
 
 ## Roadmap
 

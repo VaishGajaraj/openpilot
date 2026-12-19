@@ -8,6 +8,12 @@ telemetry. Disagreement points to GNSS jamming or spoofing, spliced or reordered
 logs, or log and video from different drives. Agreement is reported as
 "no indicators found"; it never establishes that a recording is genuine.
 
+Checks: SPEED_WHEEL (GNSS vs wheel speed), GNSS_WHEEL_LAG (time offset between the
+two speed profiles: re-timed or spliced GPS), TELEPORT (impossible steps, and wheel
+speed + gyro dead reckoning across GPS gaps), SPEED_VO, YAW_RATE, YAW_RATE_VO,
+STANDSTILL_MOTION, GNSS_HEALTH (jamming indicator, AGC, antenna) and
+GNSS_SPOOF_HEURISTICS (signal strengths, time steps, jumps at AGC changes).
+
   consistency.py ROUTE... [-o consistency.json] [--geojson flags.geojson] [--csv timeline.csv]
                  [--prefer rlog|qlog] [--grid-hz 10] [--threshold NAME=VALUE ...]
 
@@ -18,6 +24,7 @@ This tool analyses only the owner's own vehicle telemetry. It must not be used
 to track other people or vehicles.
 """
 import argparse
+import dataclasses
 import itertools
 import json
 import math
@@ -34,17 +41,29 @@ TOOL_VERSION = f'{TOOLKIT_VERSION}+consistency.1'
 EXIT_INSUFFICIENT = 3
 MAX_GRID_HZ = 100.0  # the gyro logs at ~104 Hz; a finer grid adds nothing
 
-# Untuned defaults. Every value is written to the output; cite them from there.
+# Defaults checked against real recordings (comma2k19 2018 segment, CI drives A and B of January 2021; the measured
+# values are quoted below and asserted in tests/test_consistency.py). Every value is written to the output; cite it.
 THRESHOLDS: dict[str, float] = {
   'min_valid_s': 30.0,              # a check with less valid data is SKIP
   'gps_max_gap_s': 2.0,             # GPS is never interpolated across a longer gap
   'stream_max_gap_s': 1.0,          # other streams: max(this, 2.5 x their median sample interval)
   'min_interval_s': 3.0,            # A, C, E: a disagreement must persist this long
   'warn_frac': 0.05,                # A, C, D: flagged time below this fraction of valid time is WARN, above is FAIL
-  # A SPEED_WHEEL
+  # A SPEED_WHEEL. Real wheel speed reads 0.8% (comma2k19) and 1.2% (drive A) below GNSS; tread wear moves it ~2%, and
+  # opendbc corrects known per-model wheel-speed errors of up to 3.5% (CarParams.wheelSpeedFactor), which older logs and
+  # uncorrected models still carry. 8% leaves room for both; ~8% total disagreement FAILs on the real drives.
   'speed_abs_mps': 1.0,
-  'speed_rel': 0.10,
+  'speed_rel': 0.08,
   'speed_acc_k': 3.0,
+  'speed_acc_unknown_mps': 1.5,     # fixes without speedAccuracy: the real 2018 Android stream is off by 1.4 m/s rms, 4.6 max
+  # A2 GNSS_WHEEL_LAG. Real u-blox speed lags wheel speed by 0.15 s (comma2k19, drive A) and 0.25 s (drive B).
+  'lag_search_s': 5.0,              # offsets searched, +-
+  'lag_step_s': 0.05,
+  'lag_min_s': -0.3,                # plausible receiver latency; outside it the GNSS and wheel streams are offset in time
+  'lag_max_s': 0.8,
+  'lag_window_s': 120.0,
+  'lag_min_speed_std_mps': 0.3,     # a steadier speed cannot resolve an offset
+  'lag_min_contrast': 1.3,          # rms 0.5 s away from the best offset / rms at the best offset (real drives: 1.6-8)
   # B TELEPORT
   'teleport_max_mps': 70.0,
   'teleport_hacc_k': 3.0,
@@ -52,6 +71,11 @@ THRESHOLDS: dict[str, float] = {
   'teleport_margin_m': 5.0,
   'teleport_max_accel_mps2': 12.0,
   'teleport_min_dt_s': 0.05,
+  # B2 dead reckoning across GPS gaps longer than gps_max_gap_s: wheel speed and gyro from the GNSS course at the gap start
+  'dr_rel': 0.05,                   # allowed error as a fraction of the wheel distance across the gap
+  'dr_min_speed_mps': 3.0,          # below this the GNSS course at the gap start is not usable
+  'dr_max_gap_s': 60.0,             # longer gaps are not dead reckoned: real error grows with the gap (gyro bias), from
+                                    # <= 1.7% of the distance over 20 s to 2.5% over 50 s (comma2k19); not measured beyond
   # C SPEED_VO
   'vo_min_speed_mps': 2.0,
   'vo_abs_mps': 1.5,
@@ -70,11 +94,12 @@ THRESHOLDS: dict[str, float] = {
   # E STANDSTILL_MOTION
   'standstill_v_ego_mps': 0.2,
   'standstill_v_gps_mps': 3.0,
-  # F GNSS_HEALTH
+  # F GNSS_HEALTH. Real jamInd: 4-13 (drive A), 14-50 (drive B, receiver cold start).
   'jam_ind_max': 100.0,             # u-blox MON-HW jamInd, 0-255
   'agc_drop_frac': 0.30,
   'health_min_s': 5.0,
-  # G GNSS_SPOOF_HEURISTICS
+  # G GNSS_SPOOF_HEURISTICS. Real u-blox C/N0 spread per epoch (std, 5th percentile): 3.7 dB-Hz (comma2k19), 4.7 (A),
+  # 1.6 (B: 4-7 satellites at cold start; its longest run below 2 dB-Hz lasts 1.4 s). Real max C/N0: 52 dB-Hz.
   'cno_min_svs': 6.0,
   'cno_min_std_dbhz': 2.0,
   'cno_max_dbhz': 55.0,
@@ -88,14 +113,17 @@ LIMITATIONS = [
   'A careful spoofer, or a log regenerated in full with consistent sensors, can pass every check.',
   'Tunnels, urban canyons, multipath, wheel slip, tyre wear and gyro bias cause real disagreements; ' +
   'read the h_acc and the scene before drawing conclusions.',
-  'Thresholds are untuned defaults; cite the values written in this output.',
-  'Qualcomm carrier-to-noise units are assumed to be 0.01 dB-Hz; spoofing heuristics on Qualcomm devices are less certain.',
+  'Thresholds were checked on three real drives only (one from 2018, two from 2021); cite the values written in this output.',
+  'Qualcomm carrier-to-noise units are unverified (on a real 2018 log they read ~24 dB below the u-blox receiver), so the ' +
+  'strong-signal rule is not applied to them and the other spoofing heuristics are less certain on Qualcomm devices.',
+  'A time offset between GNSS and wheel speed can also come from a device suspend (CLOCK_BOOTTIME vs CLOCK_MONOTONIC ' +
+  'publishers); chrono.py reports those as TIMEBASE_BREAK.',
   'Outputs contain exact positions and times of the drive (possibly your home); fuzz or crop them (redact.py) before publishing.',
   'UTC labels come from the GNSS-derived timebase; if the GNSS time itself is in question, rely on mono_s.',
   'This tool analyses only your own vehicle telemetry and must not be used to track other people or vehicles.',
 ]
 
-CHECK_ORDER = ('SPEED_WHEEL', 'TELEPORT', 'SPEED_VO', 'YAW_RATE', 'YAW_RATE_VO', 'STANDSTILL_MOTION', 'GNSS_HEALTH',
+CHECK_ORDER = ('SPEED_WHEEL', 'GNSS_WHEEL_LAG', 'TELEPORT', 'SPEED_VO', 'YAW_RATE', 'YAW_RATE_VO', 'STANDSTILL_MOTION', 'GNSS_HEALTH',
                'GNSS_SPOOF_HEURISTICS')
 
 CSV_HEADER = ['mono_s', 'utc_iso', 'v_gps', 'v_ego', 'v_vo', 'yaw_gnss_dps', 'yaw_gyro_dps', 'yaw_vo_dps', 'jam_ind', 'cno_std', 'flags']
@@ -226,6 +254,12 @@ class Series:
   cno_std: np.ndarray
   gyro_source: str | None = None
   gyro_bias_dps: float | None = None
+  gnss_lag_s: float = 0.0
+  fix_interval_s: float = 0.1       # median GPS fix interval
+
+  def min_run_s(self, th: dict) -> float:
+    """A disagreement must last min_interval_s and span at least two fixes (one bad 0.5 Hz fix spoils 4 s of grid)."""
+    return max(th['min_interval_s'], 2 * self.fix_interval_s + self.dt)
 
   @property
   def dt(self) -> float:
@@ -253,8 +287,18 @@ class Result:
   stats: dict = field(default_factory=dict)
 
 
+def _dur(sec: float) -> str:
+  return f'{sec:.0f} s' if sec < 90 else f'{sec / 60:.1f} min'
+
+
 def usable_fixes(fixes) -> list[gnss.GpsFix]:
-  """Usable fixes with no jump filter (a jump is exactly what TELEPORT must see)."""
+  """Usable fixes with no jump filter (a jump is exactly what TELEPORT must see).
+
+  A stream that never logged its fix flag (2018 u-blox, Android) was judged by gnss.apply_fix_evidence, which also
+  rejects a fix whose neighbours imply an impossible speed; that is a jump filter, so here such fixes are judged by
+  their own values only (gnss.fix_evidence). On the real comma2k19 segment, one fix moved 1.1 km was otherwise dropped
+  silently and TELEPORT passed."""
+  fixes = [dataclasses.replace(f, has_fix=gnss.fix_evidence(f)) if f.fix_basis == 'evidence' else f for f in fixes]
   kept, _ = gnss.filter_fixes(fixes, max_jump_mps=float('inf'))
   out = []
   for f in kept:
@@ -264,13 +308,30 @@ def usable_fixes(fixes) -> list[gnss.GpsFix]:
   return out
 
 
+def gps_gap_limit(fixes: list[gnss.GpsFix], th: dict) -> float:
+  """Longest GPS step that is not a gap: gps_max_gap_s, widened to 1.25 x the median fix interval for streams sparse by
+  design (the real 2018 Android stream logs a fix every 2.00 +- 0.03 s, which a flat 2 s limit splits at random)."""
+  if len(fixes) < 2:
+    return th['gps_max_gap_s']
+  d = np.diff([f.mono_s for f in fixes])
+  d = d[d > 0]
+  return max(th['gps_max_gap_s'], 1.25 * float(np.median(d))) if len(d) else th['gps_max_gap_s']
+
+
 def cno_epochs(drive: logio.Drive, min_svs: int) -> list[tuple[float, float, float, str]]:
-  """(mono_s, std, max, source) per raw GNSS epoch with at least min_svs tracked satellites."""
-  out = []
+  """(mono_s, std, max, source) per raw GNSS epoch with at least min_svs tracked satellites, sorted by (source, time).
+
+  Each receiver is its own series: comma2k19 logs the u-blox receiver at 10 Hz and the phone's Qualcomm receiver at
+  ~1 Hz, the latter as several reports with the same logMonoTime, which are merged into one epoch here."""
+  per: dict[tuple[str, int], list[float]] = {}
   for h in drive.gnss_health:
-    c = np.array([x for x in h.cno if x > 0], dtype=float)
-    if len(c) >= min_svs:
-      out.append((h.mono / 1e9, float(np.std(c)), float(np.max(c)), h.source))
+    if h.cno:
+      per.setdefault((h.source, h.mono), []).extend(x for x in h.cno if x > 0)
+  out = []
+  for (src, mono), cs in sorted(per.items()):
+    if len(cs) >= min_svs:
+      c = np.array(cs, dtype=float)
+      out.append((mono / 1e9, float(np.std(c)), float(np.max(c)), src))
   return out
 
 
@@ -278,22 +339,30 @@ def hw_status(drive: logio.Drive) -> list[logio.GnssHealth]:
   return [h for h in drive.gnss_health if h.jam_ind is not None or h.agc_cnt is not None or h.a_status is not None]
 
 
-def build_series(drive: logio.Drive, fixes: list[gnss.GpsFix], grid_hz: float, th: dict) -> Series:
+def agc_reported(hs: list[logio.GnssHealth]) -> bool:
+  """False when every AGC count is 0 or missing: drive B's receiver logs agcCnt 0 on all 60 MON-HW messages (cold
+  start, flags 0) while drive A's logs 234; a constant 0 is an unreported value, not a measurement."""
+  return any(h.agc_cnt for h in hs)
+
+
+def build_series(drive: logio.Drive, fixes: list[gnss.GpsFix], grid_hz: float, th: dict, lag_s: float = 0.0) -> Series:
+  """Every stream on one grid over the GNSS span. lag_s is the receiver latency (GNSS_WHEEL_LAG): GNSS speed and
+  course are moved back by it so they line up with the other sensors; positions are not moved."""
   t0, t1 = fixes[0].mono_s, fixes[-1].mono_s
   n = int(math.floor((t1 - t0) * grid_hz + 1e-9)) + 1
   t = t0 + np.arange(n) / grid_hz
   gt = np.array([f.mono_s for f in fixes])
   gg = th['gps_max_gap_s']
 
-  def gps(vals):
-    return interp_gapped(gt, vals, t, gg)
+  def gps(vals, shift=0.0):
+    return interp_gapped(gt - shift, vals, t, gg)
 
   lat = gps([f.lat for f in fixes])
   lon = gps(np.unwrap(np.array([f.lon for f in fixes]), period=360.0))
   lon = (lon + 180.0) % 360.0 - 180.0
-  v_gps = gps([f.speed for f in fixes])
-  sacc = gps([f.speed_acc if f.speed_acc is not None else 0.0 for f in fixes])
-  course = gps(unwrap_finite_deg([f.course_deg for f in fixes]))
+  v_gps = gps([f.speed for f in fixes], lag_s)
+  sacc = gps([f.speed_acc if f.speed_acc is not None else th['speed_acc_unknown_mps'] for f in fixes], lag_s)
+  course = gps(unwrap_finite_deg([f.course_deg for f in fixes]), lag_s)
 
   base = th['stream_max_gap_s']
 
@@ -335,10 +404,13 @@ def build_series(drive: logio.Drive, fixes: list[gnss.GpsFix], grid_hz: float, t
   hs = hw_status(drive)
   jam = stream([h.mono for h in hs if h.jam_ind is not None], [h.jam_ind for h in hs if h.jam_ind is not None])
   ce = cno_epochs(drive, int(th['cno_min_svs']))
+  if ce:  # the timeline shows one receiver: the one with the most epochs (u-blox when both are logged)
+    main_src = max({c[3] for c in ce}, key=lambda src: (sum(1 for c in ce if c[3] == src), src == 'ublox'))
+    ce = [c for c in ce if c[3] == main_src]
   cno_std = interp_gapped([c[0] for c in ce], [c[1] for c in ce], t, stream_gap([c[0] for c in ce], base))
   return Series(grid_hz, t, lat, lon, v_gps, sacc, course, v_ego, standstill, v_vo, v_vo_std, yaw_gnss,
                 moving_mean(yaw_gyro_raw, k), yaw_gyro_raw, moving_mean(yaw_vo_raw, k), yaw_vo_raw, jam, cno_std,
-                gyro_src, bias)
+                gyro_src, bias, lag_s, float(np.median(np.diff(gt))) if n >= 2 and len(gt) >= 2 else 0.1)
 
 
 # ---------------------------------------------------------------- checks
@@ -367,7 +439,7 @@ def _residual_check(check_id: str, s: Series, valid, resid, limit, th: dict, key
   rms, bias = float(np.sqrt(np.mean(r ** 2))), float(np.mean(r))
   bad = valid & (np.abs(resid) > limit)
   ivs = []
-  for i0, i1 in runs(bad, s.t, s.dt, th['min_interval_s']):
+  for i0, i1 in runs(bad, s.t, s.dt, s.min_run_s(th)):
     seg = resid[i0:i1 + 1]
     j = int(np.nanargmax(np.abs(seg)))
     ivs.append(Interval(check_id, float(s.t[i0]), float(s.t[i1]), float(seg[j]),
@@ -375,7 +447,7 @@ def _residual_check(check_id: str, s: Series, valid, resid, limit, th: dict, key
   flagged = sum(iv.mono_end - iv.mono_start + s.dt for iv in ivs)
   st = _rate_status(flagged, coverage, len(ivs), th)
   if st == Status.PASS:
-    summ = f'{what} agrees over {coverage / 60:.1f} min (rms {rms:.2f} m/s, bias {bias:+.2f} m/s); no indicators found'
+    summ = f'{what} agrees over {_dur(coverage)} (rms {rms:.2f} m/s, bias {bias:+.2f} m/s); no indicators found'
   else:
     summ = f'{len(ivs)} interval(s), {flagged:.0f} s of {coverage:.0f} s, where {what} disagrees (rms {rms:.2f} m/s, bias {bias:+.2f} m/s)'
   res = Result(Check(check_id, st, summ, evidence={'rms_mps': rms, 'bias_mps': bias, 'coverage_s': coverage,
@@ -387,7 +459,7 @@ def _residual_check(check_id: str, s: Series, valid, resid, limit, th: dict, key
 
 
 def check_speed_wheel(s: Series, drive: logio.Drive, th: dict) -> Result:
-  keys = ('speed_abs_mps', 'speed_rel', 'speed_acc_k', 'min_interval_s', 'warn_frac', 'min_valid_s')
+  keys = ('speed_abs_mps', 'speed_rel', 'speed_acc_k', 'speed_acc_unknown_mps', 'min_interval_s', 'warn_frac', 'min_valid_s')
   if not drive.car:
     return _skip('SPEED_WHEEL', 'no carState in log', th, keys)
   valid = np.isfinite(s.v_gps) & np.isfinite(s.v_ego) & np.isfinite(s.standstill) & (s.standstill < 0.5)
@@ -396,6 +468,98 @@ def check_speed_wheel(s: Series, drive: logio.Drive, th: dict) -> Result:
   res = _residual_check('SPEED_WHEEL', s, valid, s.v_gps - s.v_ego, limit, th, keys,
                         'tyre size, wear and wheel slip bias carState vEgo by a few percent', 'GNSS speed vs wheel speed')
   return res or _skip('SPEED_WHEEL', f'fewer than {th["min_valid_s"]:.0f} s with both GNSS and wheel speed', th, keys)
+
+
+LAG_GRID_S = 0.1
+
+
+def _lag_windows(t0: float, t1: float, w: float) -> list[tuple[float, float]]:
+  n = max(1, int(round((t1 - t0) / w)))
+  edges = np.linspace(t0, t1, n + 1)
+  return list(itertools.pairwise(edges.tolist()))
+
+
+def check_gnss_lag(drive: logio.Drive, fixes: list[gnss.GpsFix], th: dict) -> tuple[Result, float]:
+  """Time offset between GNSS speed and wheel speed, per window. Returns the result and the lag to compensate (s).
+
+  The offset that best lines up the two speed profiles is the receiver latency (real u-blox: 0.15-0.25 s). An offset
+  far outside the plausible latency means the GNSS and wheel streams were not recorded together in time: a log whose
+  GPS was re-timed, or GPS spliced in from another recording. Wheel-speed bias does not move the offset."""
+  keys = ('lag_search_s', 'lag_step_s', 'lag_min_s', 'lag_max_s', 'lag_window_s', 'lag_min_speed_std_mps', 'lag_min_contrast',
+          'gps_max_gap_s', 'stream_max_gap_s', 'min_valid_s')
+  if not drive.car:
+    return _skip('GNSS_WHEEL_LAG', 'no carState in log', th, keys), 0.0
+  gt = np.array([f.mono_s for f in fixes])
+  gv = np.array([f.speed for f in fixes])
+  ct = np.array([c.mono for c in drive.car], dtype=float) / 1e9
+  cv = np.array([c.v_ego for c in drive.car])
+  step = th['lag_step_s'] if th['lag_step_s'] > 0 else THRESHOLDS['lag_step_s']
+  lags = np.arange(-round(th['lag_search_s'] / step), round(th['lag_search_s'] / step) + 1) * step
+  half = max(1, int(round(0.5 / step)))
+  plaus = (lags >= th['lag_min_s'] - 1e-9) & (lags <= th['lag_max_s'] + 1e-9)
+  g_gap = stream_gap(gt, th['gps_max_gap_s'])  # 1 Hz and 0.5 Hz streams (qlog, 2018 Android) are sparse by design
+  t0, t1 = max(gt[0], ct[0]), min(gt[-1], ct[-1])
+  wins = []
+  coverage = 0.0
+  for a, b in _lag_windows(t0, t1, th['lag_window_s']) if t1 > t0 else []:
+    tw = np.arange(a, b, LAG_GRID_S)
+    ve = interp_gapped(ct, cv, tw, stream_gap(ct, th['stream_max_gap_s']))
+    vg = np.array([interp_gapped(gt, gv, tw + L, g_gap) for L in lags])
+    ok = np.isfinite(ve) & np.isfinite(vg).all(axis=0)
+    cov = float(ok.sum()) * LAG_GRID_S
+    if cov < th['min_valid_s']:
+      continue
+    coverage += cov
+    r = vg[:, ok] - ve[ok]
+    rms = np.std(r, axis=1)
+    i = int(np.argmin(rms))
+    near = [rms[j] for j in (i - half, i + half) if 0 <= j < len(lags)]
+    contrast = float(min(near) / max(rms[i], 1e-6))
+    v_std = float(np.std(ve[ok]))
+    w = {'mono_start': float(a), 'mono_end': float(b), 'lag_s': float(lags[i]), 'rms_mps': float(rms[i]),
+         'rms_plausible_mps': float(np.min(rms[plaus])) if plaus.any() else None, 'contrast': contrast, 'speed_std_mps': v_std}
+    if v_std < th['lag_min_speed_std_mps']:
+      w['state'] = 'unresolved'
+      w['why'] = 'wheel speed too steady'
+    elif contrast < th['lag_min_contrast']:
+      w['state'] = 'unresolved'
+      w['why'] = 'no single offset lines the speed profiles up (GNSS too sparse, or the profiles do not match)'
+    elif plaus[i]:
+      w['state'] = 'ok'
+    elif w['rms_plausible_mps'] is None or w['rms_plausible_mps'] >= th['lag_min_contrast'] * rms[i]:
+      w['state'] = 'offset'
+    else:
+      w['state'] = 'unresolved'
+      w['why'] = 'the best offset is outside the receiver latency but not clearly better than one inside it'
+    wins.append(w)
+  stats = {'rms': None, 'bias': None, 'r': None, 'coverage_s': coverage, 'windows': wins}
+  if not wins:
+    res = _skip('GNSS_WHEEL_LAG', f'fewer than {th["min_valid_s"]:.0f} s with both GNSS and wheel speed', th, keys)
+    return res, 0.0
+  ok_lags = [w['lag_s'] for w in wins if w['state'] == 'ok']
+  lag = float(np.median(ok_lags)) if ok_lags else 0.0
+  ivs = [Interval('GNSS_WHEEL_LAG', w['mono_start'], w['mono_end'], w['lag_s'],
+                  f'GNSS speed matches wheel speed best when moved by {w["lag_s"]:+.2f} s (rms {w["rms_mps"]:.2f} m/s, ' +
+                  f'vs {w["rms_plausible_mps"]:.2f} m/s within the receiver latency {th["lag_min_s"]:+.1f}..{th["lag_max_s"]:+.1f} s): ' +
+                  'GNSS and wheel streams are offset in time', 'bad') for w in wins if w['state'] == 'offset']
+  stats['n_intervals'] = len(ivs)
+  ev = {'lag_s': lag if ok_lags else None, 'n_windows': len(wins), 'n_offset': len(ivs), 'coverage_s': coverage,
+        'window_lags_s': [w['lag_s'] for w in wins], 'window_states': [w['state'] for w in wins]}
+  if ivs:
+    st = Status.FAIL
+    summ = f'GNSS and wheel speed are offset by {ivs[0].magnitude:+.2f} s in {len(ivs)} of {len(wins)} window(s), ' + \
+           'beyond any receiver latency'
+  elif ok_lags:
+    st = Status.PASS
+    summ = f'GNSS speed lags wheel speed by {lag:.2f} s (receiver latency; compensated in the other checks); no indicators found'
+  else:
+    why = sorted({w['why'] for w in wins})
+    res = _skip('GNSS_WHEEL_LAG', 'time offset between GNSS and wheel speed not resolvable: ' + '; '.join(why), th, keys)
+    res.stats['windows'] = wins
+    return res, 0.0
+  return Result(Check('GNSS_WHEEL_LAG', st, summ, evidence=ev, thresholds={k: th[k] for k in keys},
+                      caveat='a device suspend offsets BOOTTIME from MONOTONIC publishers; check chrono.py for TIMEBASE_BREAK'),
+                ivs, stats), lag
 
 
 def check_speed_vo(s: Series, drive: logio.Drive, th: dict) -> Result:
@@ -410,10 +574,36 @@ def check_speed_vo(s: Series, drive: logio.Drive, th: dict) -> Result:
   return res or _skip('SPEED_VO', f'fewer than {th["min_valid_s"]:.0f} s with GNSS above {th["vo_min_speed_mps"]} m/s and odometry', th, keys)
 
 
+def dead_reckon(a: gnss.GpsFix, b: gnss.GpsFix, s: Series, th: dict) -> tuple[float, float, float] | None:
+  """(error m, allowed m, wheel distance m) of the position reached from fix a by wheel speed and gyro, heading from the
+  GNSS course at a, compared with fix b. None if a is too slow for a course or the wheel or gyro stream has a gap."""
+  if a.speed is None or not math.isfinite(a.speed) or a.speed < th['dr_min_speed_mps'] or not math.isfinite(a.course_deg):
+    return None
+  i0 = int(math.ceil((a.mono_s - s.t[0]) * s.grid_hz - 1e-9))
+  i1 = int(math.floor((b.mono_s - s.t[0]) * s.grid_hz + 1e-9))
+  if i0 < 0 or i1 >= len(s.t) or i1 - i0 < 2:
+    return None
+  v = s.v_ego[i0:i1 + 1]
+  w = s.yaw_gyro_raw[i0:i1 + 1]
+  if not (np.isfinite(v).all() and np.isfinite(w).all()):
+    return None
+  # heading at each grid sample: GNSS course at a, then the integrated gyro (deg/s, clockwise positive like course)
+  hdg = np.radians(a.course_deg + np.concatenate([[0.0], np.cumsum(w[:-1])]) * s.dt + w[0] * (s.t[i0] - a.mono_s))
+  ds = v * s.dt
+  ds[0] = v[0] * (s.t[i0] - a.mono_s + s.dt)  # partial first and last steps
+  ds[-1] = v[-1] * (b.mono_s - s.t[i1])
+  e_dr, n_dr = float(np.sum(ds * np.sin(hdg))), float(np.sum(ds * np.cos(hdg)))
+  e_b, n_b = geo.to_enu(a.lat, a.lon, b.lat, b.lon)
+  dist = float(np.sum(np.abs(ds)))
+  hacc = max(a.h_acc_m or th['teleport_default_hacc_m'], b.h_acc_m or th['teleport_default_hacc_m'])
+  allowed = th['teleport_hacc_k'] * hacc + th['dr_rel'] * dist + th['teleport_margin_m']
+  return float(math.hypot(float(e_b) - e_dr, float(n_b) - n_dr)), allowed, dist
+
+
 def check_teleport(fixes: list[gnss.GpsFix], s: Series, th: dict) -> tuple[Result, list[tuple[float, float, float]]]:
   """Returns the result and the raw position steps (mono_a, mono_b, metres) used by the spoof heuristics."""
   keys = ('teleport_max_mps', 'teleport_hacc_k', 'teleport_default_hacc_m', 'teleport_margin_m', 'teleport_max_accel_mps2',
-          'teleport_min_dt_s', 'gps_max_gap_s', 'min_valid_s')
+          'teleport_min_dt_s', 'gps_max_gap_s', 'dr_rel', 'dr_min_speed_mps', 'dr_max_gap_s', 'min_valid_s')
   ts = np.array([f.mono_s for f in fixes])
   gaps = np.diff(ts)
   coverage = float(np.sum(gaps[gaps <= th['gps_max_gap_s']]))
@@ -422,6 +612,7 @@ def check_teleport(fixes: list[gnss.GpsFix], s: Series, th: dict) -> tuple[Resul
   v_ego_at = s.v_ego
   ivs: list[Interval] = []
   steps = []
+  n_dr, n_dr_long, dr_errs = 0, 0, []
   for a, b in itertools.pairwise(fixes):
     dt = b.mono_s - a.mono_s
     if dt < th['teleport_min_dt_s']:
@@ -448,6 +639,17 @@ def check_teleport(fixes: list[gnss.GpsFix], s: Series, th: dict) -> tuple[Resul
       why.append(f'jump {d:.0f} m in {dt:.2f} s (allowed {allowed:.0f} m)')
     if dt <= th['gps_max_gap_s'] and accel > th['teleport_max_accel_mps2']:
       why.append(f'implied acceleration {accel:.1f} m/s^2')
+    if dt > th['dr_max_gap_s']:
+      n_dr_long += 1
+    elif dt > th['gps_max_gap_s']:
+      dr = dead_reckon(a, b, s, th)
+      if dr is not None:
+        n_dr += 1
+        err, allowed_dr, dist = dr
+        dr_errs.append(err)
+        if err > allowed_dr:
+          why.append(f'wheel speed and gyro across the {dt:.1f} s gap ({dist:.0f} m) end {err:.0f} m from the next fix ' +
+                     f'(allowed {allowed_dr:.0f} m)')
     if why:
       steps.append((a.mono_s, b.mono_s, d))
       ivs.append(Interval('TELEPORT', a.mono_s, b.mono_s, d, '; '.join(why) + f' (h_acc {a.h_acc_m}, {b.h_acc_m} m)', 'bad'))
@@ -455,8 +657,13 @@ def check_teleport(fixes: list[gnss.GpsFix], s: Series, th: dict) -> tuple[Resul
     worst = max(iv.magnitude for iv in ivs)
     st, summ = Status.FAIL, f'{len(ivs)} position step(s) the vehicle could not have driven (largest {worst:.0f} m)'
   else:
-    st, summ = Status.PASS, f'no impossible position or speed steps over {coverage / 60:.1f} min of GNSS; no indicators found'
-  return Result(Check('TELEPORT', st, summ, evidence={'coverage_s': coverage, 'n_intervals': len(ivs), 'n_fixes': len(fixes)},
+    dr_txt = f'; {n_dr} GPS gap(s) bridged by wheel speed and gyro' if n_dr else ''
+    if n_dr_long:
+      dr_txt += f'; {n_dr_long} gap(s) longer than {th["dr_max_gap_s"]:.0f} s checked by distance only'
+    st, summ = Status.PASS, f'no impossible position or speed steps over {_dur(coverage)} of GNSS{dr_txt}; no indicators found'
+  ev = {'coverage_s': coverage, 'n_intervals': len(ivs), 'n_fixes': len(fixes), 'n_gaps_dead_reckoned': n_dr,
+        'n_gaps_too_long_to_dead_reckon': n_dr_long, 'max_dead_reckoning_error_m': max(dr_errs) if dr_errs else None}
+  return Result(Check('TELEPORT', st, summ, evidence=ev,
                       thresholds={k: th[k] for k in keys}, caveat='urban canyons and tunnel exits cause real jumps; check h_acc'),
                 ivs, {'rms': None, 'bias': None, 'r': None, 'coverage_s': coverage, 'n_intervals': len(ivs)}), steps
 
@@ -523,7 +730,7 @@ def _yaw_compare(check_id: str, s: Series, other_smooth: np.ndarray, other_raw: 
   bias = float(np.mean(res_all))
   r_med = float(np.median(rs)) if rs else None
   if st == Status.PASS:
-    summ = f'GNSS turn rate agrees with {label} over {coverage / 60:.1f} min ({n_turn} turning windows, rms {rms:.2f} deg/s); no indicators found'
+    summ = f'GNSS turn rate agrees with {label} over {_dur(coverage)} ({n_turn} turning windows, rms {rms:.2f} deg/s); no indicators found'
   else:
     summ = f'{len(ivs)} interval(s), {flagged:.0f} s of {coverage:.0f} s, where GNSS turns disagree with {label} (rms {rms:.2f} deg/s)'
   res = Result(Check(check_id, st, summ, evidence={'rms_dps': rms, 'bias_dps': bias, 'median_r': r_med, 'coverage_s': coverage,
@@ -564,7 +771,7 @@ def check_standstill(s: Series, drive: logio.Drive, th: dict) -> Result:
   stopped = (np.nan_to_num(s.standstill) >= 0.5) | (s.v_ego < th['standstill_v_ego_mps'])
   bad = valid & stopped & (s.v_gps > th['standstill_v_gps_mps'])
   ivs = []
-  for i0, i1 in runs(bad, s.t, s.dt, th['min_interval_s']):
+  for i0, i1 in runs(bad, s.t, s.dt, s.min_run_s(th)):
     vmax = float(np.nanmax(s.v_gps[i0:i1 + 1]))
     ivs.append(Interval('STANDSTILL_MOTION', float(s.t[i0]), float(s.t[i1]), vmax,
                         f'GNSS reports motion (up to {vmax:.1f} m/s) while wheels are stopped for {s.t[i1] - s.t[i0] + s.dt:.1f} s', 'bad'))
@@ -572,7 +779,7 @@ def check_standstill(s: Series, drive: logio.Drive, th: dict) -> Result:
   if ivs:
     st, summ = Status.FAIL, f'GNSS reports motion while wheels are stopped in {len(ivs)} interval(s), {flagged:.0f} s total'
   else:
-    st, summ = Status.PASS, f'no GNSS motion while wheels were stopped over {coverage / 60:.1f} min; no indicators found'
+    st, summ = Status.PASS, f'no GNSS motion while wheels were stopped over {_dur(coverage)}; no indicators found'
   return Result(Check('STANDSTILL_MOTION', st, summ, evidence={'coverage_s': coverage, 'flagged_s': flagged, 'n_intervals': len(ivs)},
                       thresholds={k: th[k] for k in keys}, caveat='a car on a ferry, train or tow truck moves with its wheels stopped'),
                 ivs, {'rms': None, 'bias': None, 'r': None, 'coverage_s': coverage, 'flagged_s': flagged, 'n_intervals': len(ivs)})
@@ -618,25 +825,32 @@ def check_health(drive: logio.Drive, th: dict) -> Result:
   for i0, i1 in _sample_runs(ts, np.nan_to_num(jam) > th['jam_ind_max'], th['health_min_s']):
     m = float(np.nanmax(jam[i0:i1 + 1]))
     ivs.append(Interval('GNSS_HEALTH', float(ts[i0]), float(ts[i1]), m, f'jamming indicator up to {m:.0f}/255 (interference)'))
+  agc_ok = agc_reported(hs)
   agc = np.array([h.agc_cnt if h.agc_cnt is not None else np.nan for h in hs], dtype=float)
-  agc_med = float(np.nanmedian(agc)) if np.isfinite(agc).any() else None
-  if agc_med and agc_med > 0:
-    low = np.nan_to_num(agc, nan=agc_med) < (1 - th['agc_drop_frac']) * agc_med
+  # reference: the 90th percentile, not the median, so an interferer present for most of the drive still shows
+  agc_ref = float(np.nanpercentile(agc, 90)) if agc_ok else None
+  if agc_ref:
+    low = np.nan_to_num(agc, nan=agc_ref) < (1 - th['agc_drop_frac']) * agc_ref
     for i0, i1 in _sample_runs(ts, low, th['health_min_s']):
       m = float(np.nanmin(agc[i0:i1 + 1]))
       ivs.append(Interval('GNSS_HEALTH', float(ts[i0]), float(ts[i1]), m,
-                          f'AGC count {m:.0f} is {100 * (1 - m / agc_med):.0f}% below the drive median {agc_med:.0f} (strong RF input)'))
+                          f'AGC count {m:.0f} is {100 * (1 - m / agc_ref):.0f}% below its normal level {agc_ref:.0f} (strong RF input)'))
   ant_bad = np.array([h.a_status in ('short', 'open') for h in hs])
   for i0, i1 in _sample_runs(ts, ant_bad, 0.0):
     ivs.append(Interval('GNSS_HEALTH', float(ts[i0]), float(ts[i1]), 1.0, f'antenna status {hs[i0].a_status}'))
   ivs.sort(key=lambda x: x.mono_start)
   jmax = float(np.nanmax(jam)) if np.isfinite(jam).any() else None
-  ev = {'coverage_s': coverage, 'n_samples': len(hs), 'jam_ind_max': jmax, 'agc_median': agc_med, 'n_intervals': len(ivs),
-        'antenna_states': sorted({str(h.a_status) for h in hs})}
+  ev = {'coverage_s': coverage, 'n_samples': len(hs), 'jam_ind_max': jmax, 'agc_reference': agc_ref, 'agc_reported': agc_ok,
+        'n_intervals': len(ivs), 'antenna_states': sorted({str(h.a_status) for h in hs})}
   if ivs:
     st, summ = Status.WARN, f'{len(ivs)} interval(s) of receiver interference or antenna indicators'
   else:
-    st, summ = Status.PASS, f'receiver jamming indicator, AGC and antenna normal over {coverage / 60:.1f} min; no interference indicators found'
+    what = 'jamming indicator' + (', AGC' if agc_ok else '') + ' and antenna'
+    summ = f'receiver {what} normal over {_dur(coverage)} (jamInd max {jmax:.0f}/255); no interference indicators found' \
+      if jmax is not None else f'receiver {what} normal over {_dur(coverage)}; no interference indicators found'
+    if not agc_ok:
+      summ += ' (AGC not reported: agcCnt 0 on every message)'
+    st = Status.PASS
   return Result(Check('GNSS_HEALTH', st, summ, evidence=ev, thresholds={k: th[k] for k in keys},
                       caveat='jamInd and AGC respond to any strong RF (other electronics, nearby transmitters), not only deliberate jamming'),
                 ivs, {'rms': None, 'bias': None, 'r': None, 'coverage_s': coverage, 'n_intervals': len(ivs)})
@@ -646,26 +860,33 @@ def check_spoof(drive: logio.Drive, fixes: list[gnss.GpsFix], steps: list[tuple[
   keys = ('cno_min_svs', 'cno_min_std_dbhz', 'cno_max_dbhz', 'health_min_s', 'agc_change_frac', 'step_agc_window_s', 'time_step_s',
           'min_valid_s')
   ce = cno_epochs(drive, int(th['cno_min_svs']))
-  hs = [h for h in hw_status(drive) if h.agc_cnt is not None]
+  hs_all = hw_status(drive)
+  hs = [h for h in hs_all if h.agc_cnt is not None] if agc_reported(hs_all) else []
   if not ce and not hs:
-    return _skip('GNSS_SPOOF_HEURISTICS', _no_raw_reason(drive), th, keys)
+    reason = _no_raw_reason(drive) if not hs_all else 'no satellite signal strengths and no receiver AGC reported'
+    return _skip('GNSS_SPOOF_HEURISTICS', reason, th, keys)
   spans = [(c[0]) for c in ce] + [h.mono / 1e9 for h in hs]
   coverage = float(max(spans) - min(spans))
   if coverage < th['min_valid_s']:
     return _skip('GNSS_SPOOF_HEURISTICS', f'fewer than {th["min_valid_s"]:.0f} s of raw GNSS telemetry', th, keys)
   ivs = []
   sources = sorted({c[3] for c in ce})
-  if ce:
-    ts = np.array([c[0] for c in ce])
-    std = np.array([c[1] for c in ce])
-    mx = np.array([c[2] for c in ce])
+  for src in sources:  # one receiver at a time: their epochs interleave and their C/N0 scales differ
+    sc = [c for c in ce if c[3] == src]
+    ts = np.array([c[0] for c in sc])
+    std = np.array([c[1] for c in sc])
+    mx = np.array([c[2] for c in sc])
     for i0, i1 in _sample_runs(ts, std < th['cno_min_std_dbhz'], th['health_min_s']):
       m = float(np.min(std[i0:i1 + 1]))
       ivs.append(Interval('GNSS_SPOOF_HEURISTICS', float(ts[i0]), float(ts[i1]), m,
-                          f'satellite signal strengths abnormally uniform (std {m:.2f} dB-Hz); one transmitter can look like this'))
+                          f'{src} satellite signal strengths abnormally uniform (std {m:.2f} dB-Hz) for ' +
+                          f'{ts[i1] - ts[i0]:.1f} s; one transmitter can look like this'))
+    if src == 'qcom':
+      continue  # units unverified (see LIMITATIONS): no absolute strength rule
     for i0, i1 in _sample_runs(ts, mx > th['cno_max_dbhz'], th['health_min_s']):
       m = float(np.max(mx[i0:i1 + 1]))
-      ivs.append(Interval('GNSS_SPOOF_HEURISTICS', float(ts[i0]), float(ts[i1]), m, f'implausibly strong satellite signal ({m:.1f} dB-Hz)'))
+      ivs.append(Interval('GNSS_SPOOF_HEURISTICS', float(ts[i0]), float(ts[i1]), m,
+                          f'implausibly strong {src} satellite signal ({m:.1f} dB-Hz)'))
   # position/time step near an AGC change
   agc_changes = []
   for a, b in itertools.pairwise(hs):
@@ -683,29 +904,36 @@ def check_spoof(drive: logio.Drive, fixes: list[gnss.GpsFix], steps: list[tuple[
   for kind, items in (('position', steps), ('time', time_steps)):
     for ma, mb, mag in items:
       near = [c for c in agc_changes if ma - win <= c[0] <= mb + win]
+      unit = 'm' if kind == 'position' else 's'
       if near:
         c = near[0]
         n_bad += 1
-        unit = 'm' if kind == 'position' else 's'
         ivs.append(Interval('GNSS_SPOOF_HEURISTICS', min(ma, c[0]), max(mb, c[0]), mag,
                             f'GNSS {kind} step of {mag:+.1f} {unit} within {win:.0f} s of an AGC change {c[1]} -> {c[2]} ' +
                             '(receiver input changed when the solution jumped)', 'bad'))
+      elif kind == 'time':
+        ivs.append(Interval('GNSS_SPOOF_HEURISTICS', ma, mb, mag,
+                            f'GNSS time jumped {mag:+.1f} s against the device clock between consecutive fixes ' +
+                            '(spoofed time, spliced logs, or a receiver time correction)'))
   ivs.sort(key=lambda x: x.mono_start)
   ev = {'coverage_s': coverage, 'n_epochs': len(ce), 'sources': sources, 'n_agc_changes': len(agc_changes),
-        'n_time_steps': len(time_steps), 'median_cno_std': float(np.median([c[1] for c in ce])) if ce else None,
-        'agc_rule_ran': bool(hs), 'cno_rules_ran': bool(ce), 'n_intervals': len(ivs)}
+        'n_time_steps': len(time_steps), 'agc_rule_ran': bool(hs), 'cno_rules_ran': bool(ce), 'n_intervals': len(ivs),
+        'median_cno_std': {src: float(np.median([c[1] for c in ce if c[3] == src])) for src in sources},
+        'max_cno': {src: float(np.max([c[2] for c in ce if c[3] == src])) for src in sources}}
   if n_bad:
     st, summ = Status.FAIL, f'{n_bad} GNSS jump(s) coincide with a receiver AGC change; {len(ivs)} interval(s) need explanation'
   elif ivs:
-    st, summ = Status.WARN, f'{len(ivs)} interval(s) with signal-strength patterns seen in spoofing'
+    st, summ = Status.WARN, f'{len(ivs)} interval(s) with signal-strength or time patterns seen in spoofing'
   else:
     ran = (['satellite signal strengths'] if ce else []) + (['GNSS steps vs receiver AGC'] if hs else [])
-    st, summ = Status.PASS, f'no spoofing indicators in {" or ".join(ran)} over {coverage / 60:.1f} min'
+    st, summ = Status.PASS, f'no spoofing indicators in {" or ".join(ran)} over {_dur(coverage)}'
     if not ce:
       summ += ' (no satellite signal strengths in log; uniform/strong-signal rules not run)'
+    if not hs:
+      summ += ' (no receiver AGC in log; step-vs-AGC rule not run)'
   caveat = 'heuristics only; a careful spoofer imitates realistic signal strengths'
   if 'qcom' in sources:
-    caveat += '; Qualcomm carrierNoise units are assumed (0.01 dB-Hz)'
+    caveat += '; Qualcomm carrierNoise units are unverified, so the strong-signal rule is not applied to them'
   return Result(Check('GNSS_SPOOF_HEURISTICS', st, summ, evidence=ev, thresholds={k: th[k] for k in keys}, caveat=caveat),
                 ivs, {'rms': None, 'bias': None, 'r': None, 'coverage_s': coverage, 'n_intervals': len(ivs)})
 
@@ -715,17 +943,17 @@ def summary_check(results: dict[str, Result], s: Series | None) -> Check:
   skipped = {k: results[k].stats.get('skip_reason', '') for k in CHECK_ORDER if k in results and results[k].check.status == Status.SKIP}
   n_iv = sum(len(results[k].intervals) for k in results)
   valid_s = {k: results[k].stats.get('coverage_s', 0.0) for k in results}
-  minutes = (s.t[-1] - s.t[0] + s.dt) / 60 if s is not None and len(s.t) else 0.0
+  span = _dur(s.t[-1] - s.t[0] + s.dt) if s is not None and len(s.t) else '0 s'
   if n_iv == 0 and ran:
-    sensors = [name for name, ks in (('wheel speed', ('SPEED_WHEEL', 'STANDSTILL_MOTION')), ('visual odometry', ('SPEED_VO', 'YAW_RATE_VO')),
+    sensors = [name for name, ks in (('wheel speed', ('SPEED_WHEEL', 'GNSS_WHEEL_LAG', 'STANDSTILL_MOTION')), ('visual odometry', ('SPEED_VO', 'YAW_RATE_VO')),
                                      ('gyro', ('YAW_RATE',))) if any(k in ran for k in ks)]
     tail = ('no interference indicators found' if {'GNSS_HEALTH', 'GNSS_SPOOF_HEURISTICS'} & set(ran)
             else 'receiver interference telemetry not available')
     if sensors:
       sensor_txt = ', '.join(sensors[:-1]) + ' and ' + sensors[-1] if len(sensors) > 1 else sensors[0]
-      summ = f'GNSS track is consistent with {sensor_txt} over {minutes:.0f} min; {tail}'
+      summ = f'GNSS track is consistent with {sensor_txt} over {span}; {tail}'
     elif 'TELEPORT' in ran:
-      summ = (f'GNSS track has no impossible steps over {minutes:.0f} min, but no independent sensor (wheel speed, ' +
+      summ = (f'GNSS track has no impossible steps over {span}, but no independent sensor (wheel speed, ' +
               f'visual odometry, gyro) could be compared with it; {tail}')
     else:
       summ = f'GNSS track not checked: no comparison had enough GNSS data; receiver telemetry only: {tail}'
@@ -839,7 +1067,9 @@ def analyse(drive: logio.Drive, grid_hz: float, th: dict) -> tuple[dict[str, Res
     for k in CHECK_ORDER:
       results[k] = _skip(k, 'no usable GPS', th)
     return results, None, fixes, tb
-  s = build_series(drive, fixes, grid_hz, th)
+  th = {**th, 'gps_max_gap_s': gps_gap_limit(fixes, th)}
+  results['GNSS_WHEEL_LAG'], lag = check_gnss_lag(drive, fixes, th)
+  s = build_series(drive, fixes, grid_hz, th, lag)
   results['SPEED_WHEEL'] = check_speed_wheel(s, drive, th)
   results['TELEPORT'], steps = check_teleport(fixes, s, th)
   results['SPEED_VO'] = check_speed_vo(s, drive, th)
@@ -864,8 +1094,9 @@ def _parse_threshold(s: str) -> tuple[str, float]:
     x = float(v)
   except ValueError:
     raise argparse.ArgumentTypeError(f'threshold {k} needs a number, got {v!r}') from None
-  if not math.isfinite(x) or x < 0:
-    # a NaN threshold makes every comparison False and silently disables a check
+  if not math.isfinite(x) or (x < 0 and THRESHOLDS[k] >= 0):
+    # a NaN threshold makes every comparison False and silently disables a check; only thresholds whose default is
+    # negative (lag_min_s: GNSS may lead wheel speed) take negative values
     raise argparse.ArgumentTypeError(f'threshold {k} must be a finite non-negative number, got {v!r}')
   return k, x
 
@@ -902,7 +1133,7 @@ def main(argv: list[str] | None = None) -> int:
   log_kind = 'qlog' if drive.log_kinds == {'qlog'} else ('rlog' if drive.log_kinds == {'rlog'} else 'mixed' if drive.log_kinds else 'none')
   grid_hz = 1.0 if log_kind == 'qlog' else float(args.grid_hz)
   results, s, fixes, tb = analyse(drive, grid_hz, th)
-  identifiers = privacy.collect_identifiers(drive.init, drive.car_vin)
+  identifiers = privacy.collect_identifiers(drive.init, drive.car_vin, route=route)
 
   checks = [results[k].check for k in CHECK_ORDER]
   checks.append(summary_check(results, s))
@@ -910,7 +1141,7 @@ def main(argv: list[str] | None = None) -> int:
   gps_cov = 0.0
   if len(fixes) >= 2:
     g = np.diff([f.mono_s for f in fixes])
-    gps_cov = float(np.sum(g[g <= th['gps_max_gap_s']]))
+    gps_cov = float(np.sum(g[g <= gps_gap_limit(fixes, th)]))
   insufficient = gps_cov < th['min_valid_s']
 
   extra = {
@@ -924,7 +1155,11 @@ def main(argv: list[str] | None = None) -> int:
     'gps_service': drive.gps_service,
     'gps_usable_fixes': len(fixes),
     'gps_coverage_s': gps_cov,
+    'gps_gap_s_effective': gps_gap_limit(fixes, th),
     'gyro_source': s.gyro_source if s is not None else None,
+    'gnss_lag_s': s.gnss_lag_s if s is not None else None,
+    'gps_fix_basis': drive.gps_fix_basis,
+    'data_notes': list(drive.notes),
     'timebase': {'source': tb.source, 'uncertainty_s': _f(tb.uncertainty_s), 'flags': list(tb.flags)},
     'utc_labels': tb.source != 'none',
     'insufficient_data': insufficient,
@@ -948,7 +1183,7 @@ def main(argv: list[str] | None = None) -> int:
 
   print(rep.to_console())
   if insufficient:
-    print(f'\ninsufficient data: {gps_cov:.0f} s of usable GPS (need {th["min_valid_s"]:.0f} s)', file=sys.stderr)
+    print(f'\ninsufficient data: {gps_cov:.1f} s of usable GPS (need {th["min_valid_s"]:.0f} s)', file=sys.stderr)
     return EXIT_INSUFFICIENT
   return rep.exit_code()
 

@@ -2,6 +2,14 @@
 
 Never compute a segment frame as frame_id // 1200: dropped frames and the
 EncodeIdx segmentNum offset break that. Use the EncodeIdx table instead.
+
+Legacy (2018) EncodeIdx: one service carries several encoders, so only entries of the encoder type that wrote
+the camera's video index its frames (CAMERA_ENCODE_TYPES). Those entries have timestampSof = 0, flags = 0 and
+len = 0. Frame times then come from the camera state of the same frameId (its end-of-frame time; start of frame
+is earlier by the exposure and readout, at most one frame period) or, failing that, from the EncodeIdx
+logMonoTime (45-105 ms after the camera state on comma2k19). FrameRef.time_basis and time_unc_s say which, and
+FrameRef.encoder_meta is False when keyframe flags and sizes were not logged (keyframe and length are then
+unknown, not False and 0).
 """
 import hashlib
 import json
@@ -19,13 +27,23 @@ from openpilot.tools.lib import vidindex as vi
 CAMERA_ENCODE_SERVICE = {'fcamera': 'narrowRoadEncodeIdx', 'ecamera': 'wideRoadEncodeIdx', 'dcamera': 'cabinEncodeIdx',
                          'qcamera': 'qNarrowRoadEncodeIdx'}
 EXPECTED_GOP = {'qcamera': 15}
+EON_FCAMERA_WIDTH = 1164   # 2018 EON road camera, keyframe every 15 frames (comma2k19 fcamera.hevc)
 KEYFRAME_FLAG = 0x8
+# encoder types that wrote each camera's video, in order of preference (one type is used per table)
+CAMERA_ENCODE_TYPES = {'fcamera': ('fullHEVC',), 'ecamera': ('fullHEVC',), 'dcamera': ('frontDEPRECATED', 'fullHEVC'),
+                       'qcamera': ('qcameraH264',)}
+# 2018 logs had a single EncodeIdx service (now narrowRoadEncodeIdx) for every encoder
+LEGACY_ENCODE_SERVICE = {'dcamera': 'narrowRoadEncodeIdx', 'qcamera': 'narrowRoadEncodeIdx'}
+FRAME_PERIOD_S = 0.05      # 20 fps road cameras
+LOG_TIME_LAG_MAX_S = 0.11  # EncodeIdx logMonoTime trails the camera state by 45-105 ms (comma2k19)
 
 
 def expected_gop(camera: str, width: int | None = None) -> int:
-  """Expected keyframe interval: 15 for qcamera, else 20 if width <= 1344 else 30."""
+  """Expected keyframe interval: 15 for qcamera and the 1164-wide EON road camera, else 20 if width <= 1344 else 30."""
   if camera in EXPECTED_GOP:
     return EXPECTED_GOP[camera]
+  if width == EON_FCAMERA_WIDTH:
+    return 15
   return 20 if (width is None or width <= 1344) else 30
 
 
@@ -46,13 +64,47 @@ class FrameRef:
   ts_eof: int
   keyframe: bool
   length: int
+  time_basis: str = 'encode'  # 'encode' (EncodeIdx timestampSof), 'camera_eof' or 'log' (legacy fallbacks)
+  time_unc_s: float = 0.0     # extra uncertainty of ts_sof from the fallback
+  encoder_meta: bool = True   # False: keyframe flags and sizes were not logged (keyframe/length unknown)
+
+
+def video_entries(entries, camera: str) -> list:
+  """The EncodeEntries that index this camera's video: entries of the first of the camera's encoder types present. A
+  stream with a single type of unknown name is kept whole (unambiguous); a mix with none of the expected types yields
+  nothing."""
+  entries = list(entries or [])
+  if not entries:
+    return []
+  for t in CAMERA_ENCODE_TYPES.get(camera, ()):
+    sel = [e for e in entries if e.enc_type == t]
+    if sel:
+      return sel
+  return entries if len({e.enc_type for e in entries}) == 1 else []
+
+
+def camera_entries(encode: dict, camera: str) -> list:
+  """EncodeEntries for a camera's video from Drive.encode: its own service, or for legacy logs the single 2018 EncodeIdx
+  service, filtered to the camera's encoder type (video_entries)."""
+  sel = video_entries(encode.get(CAMERA_ENCODE_SERVICE[camera], []), camera)
+  if not sel and camera in LEGACY_ENCODE_SERVICE:
+    sel = video_entries(encode.get(LEGACY_ENCODE_SERVICE[camera], []), camera)
+    if sel and all(e.enc_type == 'fullHEVC' for e in sel):
+      return []  # the road camera's own entries, not this camera's
+  return sel
 
 
 def build_frame_table(entries, camera: str) -> list[FrameRef]:
-  """FrameRefs from EncodeEntry list; corrects the EncodeIdx segmentNum offset (most common segment_num - log_seg)."""
+  """FrameRefs from EncodeEntry list; corrects the EncodeIdx segmentNum offset (most common segment_num - log_seg).
+
+  Only entries of the camera's encoder type are used (video_entries). When timestampSof is 0 (legacy logs) ts_sof is
+  the camera state's time for that frame (EncodeEntry.cam_ts_sof, else cam_ts_eof) or else the EncodeIdx logMonoTime,
+  and time_basis / time_unc_s say so."""
+  entries = video_entries(entries, camera)
   if not entries:
     return []
   offset = Counter(e.segment_num - e.log_seg for e in entries).most_common(1)[0][0]
+  meta = any(e.flags or e.length for e in entries)
   seen: set[tuple[int, int]] = set()
   out = []
   for e in entries:
@@ -61,7 +113,17 @@ def build_frame_table(entries, camera: str) -> list[FrameRef]:
     if key in seen:
       continue
     seen.add(key)
-    out.append(FrameRef(camera, seg, e.segment_id, e.frame_id, e.ts_sof, e.ts_eof, bool(e.flags & KEYFRAME_FLAG), e.length))
+    ts, basis, unc = e.ts_sof, 'encode', 0.0
+    if ts == 0:
+      cs, ce = getattr(e, 'cam_ts_sof', 0), getattr(e, 'cam_ts_eof', 0)
+      if cs:
+        ts, basis = cs, 'camera_sof'
+      elif ce:
+        ts, basis, unc = ce, 'camera_eof', FRAME_PERIOD_S
+      else:
+        ts, basis, unc = e.mono, 'log', LOG_TIME_LAG_MAX_S
+    out.append(FrameRef(camera, seg, e.segment_id, e.frame_id, ts, e.ts_eof or getattr(e, 'cam_ts_eof', 0),
+                        bool(e.flags & KEYFRAME_FLAG), e.length, basis, unc, meta))
   out.sort(key=lambda f: (f.ts_sof, f.seg_num, f.frame_idx))
   return out
 
@@ -96,6 +158,7 @@ class VideoIndex:
   pts_us: list[int] | None = None
   corrupt: bool = False
   error: str | None = None
+  irap: list[int] = field(default_factory=list)  # HEVC random access points (IDR/CRA/BLA): where decoding can start
 
 
 def ffprobe_stream(path: str) -> dict:
@@ -118,15 +181,21 @@ def ffprobe_stream(path: str) -> dict:
 
 
 _SLICE = vi.HEVC_CODED_SLICE_SEGMENT_NAL_UNITS
+_IRAP_TYPES = range(16, 24)  # BLA_W_LP .. RSV_IRAP_VCL23 (H.265 table 7-1)
 
 
 def index_hevc(path: str) -> VideoIndex:
-  """Walk HEVC NAL units into access units: count, keyframes (first slice is I) and AU byte sizes (incl. parameter sets)."""
+  """Walk HEVC NAL units into access units: count, keyframes (first slice is I), random access points (irap) and AU
+  byte sizes (incl. parameter sets).
+
+  keyframes and irap differ on 2018 EON video: comma2k19's fcamera.hevc has an I picture every 15 frames but only
+  frame 0 is an IDR; the others are TRAIL_R pictures with I slices. ffprobe (and index_ts) flag only the IRAP ones."""
   with open(path, 'rb') as f:
     dat = f.read()
   vidx = VideoIndex(path, 'hevc', 0)
   sizes: list[int] = []
   keys: list[int] = []
+  irap: list[int] = []
   au_start: int | None = None
   prev_slice = False
   i = 1
@@ -148,6 +217,8 @@ def index_hevc(path: str) -> VideoIndex:
           # the AU index of this picture is len(sizes)
           if slice_type == 2:
             keys.append(len(sizes))
+          if int(t) in _IRAP_TYPES:
+            irap.append(len(sizes))
       else:
         if prev_slice or au_start is None:
           if au_start is not None:
@@ -165,6 +236,7 @@ def index_hevc(path: str) -> VideoIndex:
   vidx.frame_sizes = sizes
   vidx.n_frames = len(sizes)
   vidx.keyframes = keys
+  vidx.irap = irap
   try:
     info = ffprobe_stream(path)
     vidx.width, vidx.height = info['width'], info['height']
@@ -174,7 +246,7 @@ def index_hevc(path: str) -> VideoIndex:
 
 
 def index_ts(path: str) -> VideoIndex:
-  """Index an MPEG-TS (qcamera.ts) with ffprobe packets: keyframes, sizes and pts."""
+  """Index an MPEG-TS (qcamera.ts) with ffprobe packets: keyframes (ffprobe's K flag: random access points), sizes and pts."""
   cmd = [_bin('ffprobe'), '-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts_time,flags,size',
          '-of', 'json', path]
   r = subprocess.run(cmd, capture_output=True, check=False)
@@ -194,6 +266,7 @@ def index_ts(path: str) -> VideoIndex:
     assert vidx.pts_us is not None
     vidx.pts_us.append(round(float(pt) * 1e6) if pt not in (None, 'N/A') else -1)
   vidx.n_frames = len(pk)
+  vidx.irap = list(vidx.keyframes)  # ffprobe flags random access points only
   info = ffprobe_stream(path)
   vidx.width, vidx.height = info['width'], info['height']
   return vidx
@@ -202,8 +275,9 @@ def index_ts(path: str) -> VideoIndex:
 def encode_jpeg(rgb: np.ndarray, out_jpg: str) -> None:
   """Encode an RGB uint8 array to JPEG (or PNG by extension) with ffmpeg, without metadata."""
   h, w = rgb.shape[:2]
+  # bitexact: without it the JPEG carries a 'Lavc<version>' comment naming the encoder build (seen on real stills)
   cmd = [_bin('ffmpeg'), '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{w}x{h}', '-i', '-',
-         '-frames:v', '1', '-map_metadata', '-1']
+         '-frames:v', '1', '-map_metadata', '-1', '-fflags', '+bitexact', '-flags:v', '+bitexact']
   if not out_jpg.lower().endswith('.png'):
     cmd += ['-q:v', '2']
   tmp = out_jpg + '.tmp' + os.path.splitext(out_jpg)[1]

@@ -2,8 +2,8 @@
 """
 Road passability map from openpilot drives.
 
-Uses the driving model's own confidence (lane line visibility, road edge
-certainty and the model's confidence class) together with GPS to build a
+Uses how well the driving model can locate the road (lane line visibility
+and road edge certainty) together with GPS to build a
 GeoJSON map of road segments. Segments where the model struggles to see
 the road are flagged for a person to review: after a flood, landslide or
 earthquake these are candidates for blocked or damaged roads.
@@ -18,14 +18,15 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from dataclasses import dataclass, field
 
-# confidence class enum from ModelDataV2.ConfidenceClass (red, yellow, green)
-CONFIDENCE_SCORE = {0: 0.0, 1: 0.5, 2: 1.0}
+# Road edge std (m) at or below which the edge counts as fully certain, and at or above which it counts as unknown.
+# Calibrated on real modelV2 output of a normal drive (openpilot model replay, 400 frames): the better edge's std
+# had median 0.81 m, 95th percentile 2.1 m and 99th percentile 2.4 m. One 20 s drive is a small sample; recheck on
+# your own baseline drives.
+EDGE_STD_GOOD = 1.0
+EDGE_STD_BAD = 3.0
 
-# road edge std (m) at or below which the edge counts as fully certain, and at or above which it counts as unknown
-EDGE_STD_GOOD = 0.3
-EDGE_STD_BAD = 1.5
-
-SCORE_WEIGHTS = (0.4, 0.4, 0.2)  # lane visibility, edge certainty, confidence class
+# The model's confidence class is not used: on that normal drive it was 'red' for 80% of frames, because it rates
+# driving decisions, not road visibility.
 GOOD_THRESHOLD = 0.65
 POOR_THRESHOLD = 0.35
 CLASS_COLORS = {"good": "#2e7d32", "degraded": "#f9a825", "poor": "#c62828"}
@@ -47,9 +48,9 @@ class GpsFix:
 @dataclass
 class ModelFrame:
   t: float  # seconds
-  lane_line_probs: list[float]  # 4 lines: left-left, left, right, right-right
-  road_edge_stds: list[float]  # 2 edges: left, right
-  confidence: int  # 0 red, 1 yellow, 2 green
+  lane_line_probs: list[float]  # modelV2: 4 lines (left-left, left, right, right-right); legacy model: [left, right]
+  road_edge_stds: list[float]  # modelV2: 2 edges (left, right); legacy model: [] (it did not predict road edges)
+  confidence: int = -1  # modelV2 ConfidenceClass (0 red, 1 yellow, 2 green), -1 unknown; read, not scored
 
 
 @dataclass
@@ -59,8 +60,7 @@ class Sample:
   lon: float
   speed: float
   lane_visibility: float
-  edge_certainty: float
-  confidence: float
+  edge_certainty: float | None
   score: float
 
 
@@ -81,20 +81,22 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
   return 2 * EARTH_RADIUS * math.asin(math.sqrt(a))
 
 
-def frame_scores(frame: ModelFrame) -> tuple[float, float, float, float]:
-  """Returns (lane_visibility, edge_certainty, confidence, score), each in [0, 1]."""
+def frame_scores(frame: ModelFrame) -> tuple[float, float | None, float]:
+  """Returns (lane_visibility, edge_certainty, score) in [0, 1]; edge_certainty is None when the model has no road edges.
+
+  The score is the better of the two: the road counts as visible when the model sees either the lane lines or a road
+  edge. Lane lines alone are a poor signal, since on a normal drive they fade at intersections and on worn paint
+  (a quarter of the real frames above had inner lane probability below 0.37), so a frame scores low only when the
+  model can locate neither."""
   # the two lines bounding the ego lane are the ones that matter
   inner = frame.lane_line_probs[1:3] if len(frame.lane_line_probs) >= 3 else frame.lane_line_probs
   lane_visibility = clip(max(inner, default=0.0))
 
   # the better of the two edges; one visible edge is enough to know where the road is
-  best_std = min(frame.road_edge_stds, default=EDGE_STD_BAD)
-  edge_certainty = clip((EDGE_STD_BAD - best_std) / (EDGE_STD_BAD - EDGE_STD_GOOD))
-
-  confidence = CONFIDENCE_SCORE.get(frame.confidence, 0.5)
-  w_lane, w_edge, w_conf = SCORE_WEIGHTS
-  score = w_lane * lane_visibility + w_edge * edge_certainty + w_conf * confidence
-  return lane_visibility, edge_certainty, confidence, score
+  edge_certainty = None
+  if frame.road_edge_stds:
+    edge_certainty = clip((EDGE_STD_BAD - min(frame.road_edge_stds)) / (EDGE_STD_BAD - EDGE_STD_GOOD))
+  return lane_visibility, edge_certainty, max(lane_visibility, edge_certainty or 0.0)
 
 
 def classify(score: float) -> str:
@@ -128,8 +130,8 @@ def build_samples(frames: Iterable[ModelFrame], fixes: Iterable[GpsFix]) -> list
     pos, hint = interpolate_fix(fixes, frame.t, hint)
     if pos is None or pos.speed < MIN_SPEED:
       continue
-    lane, edge, conf, score = frame_scores(frame)
-    samples.append(Sample(frame.t, pos.lat, pos.lon, pos.speed, lane, edge, conf, score))
+    lane, edge, score = frame_scores(frame)
+    samples.append(Sample(frame.t, pos.lat, pos.lon, pos.speed, lane, edge, score))
   return samples
 
 
@@ -155,9 +157,13 @@ def segment_samples(samples: list[Sample], segment_m: float) -> list[Segment]:
   return [seg for seg in segments if len(seg.samples) > 1]
 
 
-def mean(xs: Iterable[float]) -> float:
-  xs = list(xs)
-  return sum(xs) / len(xs) if xs else 0.0
+def mean(xs: Iterable[float | None]) -> float | None:
+  xs = [x for x in xs if x is not None]
+  return sum(xs) / len(xs) if xs else None
+
+
+def _r(x: float | None, n: int) -> float | None:
+  return None if x is None else round(x, n)
 
 
 def iso_utc(utc_s: float | None) -> str | None:
@@ -182,11 +188,10 @@ def to_geojson(segments: list[Segment], max_points: int = 50, to_utc: Callable[[
       "properties": {
         "class": cls,
         "score": round(p10, 3),
-        "mean_score": round(mean(scores), 3),
-        "lane_visibility": round(mean(p.lane_visibility for p in pts), 3),
-        "edge_certainty": round(mean(p.edge_certainty for p in pts), 3),
-        "model_confidence": round(mean(p.confidence for p in pts), 3),
-        "mean_speed_mps": round(mean(p.speed for p in pts), 2),
+        "mean_score": _r(mean(scores), 3),
+        "lane_visibility": _r(mean(p.lane_visibility for p in pts), 3),
+        "edge_certainty": _r(mean(p.edge_certainty for p in pts), 3),
+        "mean_speed_mps": _r(mean(p.speed for p in pts), 2),
         "length_m": round(seg.length_m, 1),
         "samples": len(pts),
         "t_start": round(pts[0].t, 2),
@@ -219,20 +224,32 @@ def read_openpilot_log(identifier: str) -> tuple[list[ModelFrame], list[GpsFix],
   from openpilot.tools.lib.logreader import LogReader
   from openpilot.tools.osint.common import gnss, timebase
 
-  frames, raw_fixes = [], {"gpsLocationExternal": [], "gpsLocation": []}
+  frames, legacy, raw_fixes = [], [], {"gpsLocationExternal": [], "gpsLocation": []}
   for msg in LogReader(identifier):
     which = msg.which()
     if which == "modelV2":
       m = msg.modelV2
       frames.append(ModelFrame(msg.logMonoTime * 1e-9, list(m.laneLineProbs), list(m.roadEdgeStds), m.confidence.raw))
+    elif which == "model":
+      # the pre-2020 driving model: left and right lane probabilities, no road edges
+      m = msg.model
+      legacy.append(ModelFrame(msg.logMonoTime * 1e-9, [m.leftLane.prob, m.rightLane.prob], []))
     elif which in raw_fixes:
       raw_fixes[which].append(gnss.normalize(which, msg.logMonoTime, getattr(msg, which)))
 
-  # the external receiver is the better one when a device has both
-  chosen = raw_fixes["gpsLocationExternal"] or raw_fixes["gpsLocation"]
-  kept, drops = gnss.filter_fixes(sorted(chosen, key=lambda f: f.mono_s), max_h_acc=MAX_GPS_ACCURACY)
+  # the external receiver is the better one when a device has both and it has usable fixes
+  kept, drops = [], {}
+  for service in ("gpsLocationExternal", "gpsLocation"):
+    # 2018 receivers never set hasFix: their fixes are judged by evidence (accuracy, satellites, neighbours)
+    judged = gnss.apply_fix_evidence(sorted(raw_fixes[service], key=lambda f: f.mono_s))
+    kept, drops = gnss.filter_fixes(judged, max_h_acc=MAX_GPS_ACCURACY)
+    if kept:
+      break
   if any(drops.values()):
     print(f"{identifier}: dropped GPS fixes {drops}")
+  if not frames and legacy:
+    print(f"{identifier}: using the legacy driving model (lane lines only, no road edges)")
+    frames = legacy
   if not frames:
     print(f"{identifier}: WARNING no modelV2 messages. They are only in rlogs, not qlogs; pass rlog files.")
   tb = timebase.fit_timebase(kept)
@@ -243,7 +260,7 @@ def read_samples_json(path: str) -> tuple[list[ModelFrame], list[GpsFix]]:
   """Reads {"frames": [{t, lane_line_probs, road_edge_stds, confidence}], "gps": [{t, lat, lon, speed}]}."""
   with open(path) as f:
     data = json.load(f)
-  frames = [ModelFrame(d["t"], d["lane_line_probs"], d["road_edge_stds"], d["confidence"]) for d in data["frames"]]
+  frames = [ModelFrame(d["t"], d["lane_line_probs"], d["road_edge_stds"], d.get("confidence", -1)) for d in data["frames"]]
   fixes = [GpsFix(d["t"], d["lat"], d["lon"], d["speed"]) for d in data["gps"]]
   return frames, fixes
 

@@ -6,19 +6,22 @@ This is a **triage aid, not ground truth**. A low score can also mean an unmarke
 
 ## How it scores
 
-For each `modelV2` frame it combines, each in [0, 1]:
+For each driving-model frame it measures, each in [0, 1]:
 
-| Signal | Source | Weight |
-|---|---|---|
-| Lane visibility | highest probability of the two lines bounding the ego lane (`laneLineProbs[1:3]`) | 0.4 |
-| Edge certainty | the more certain road edge (`roadEdgeStds`): 0.3 m or less counts as 1, 1.5 m or more as 0 | 0.4 |
-| Model confidence | `confidence`: green 1, yellow 0.5, red 0 | 0.2 |
+| Signal | Source |
+|---|---|
+| Lane visibility | highest probability of the two lines bounding the ego lane (`modelV2.laneLineProbs[1:3]`; on pre-2020 logs the legacy `model.leftLane.prob` / `rightLane.prob`) |
+| Edge certainty | the more certain road edge (`modelV2.roadEdgeStds`): 1.0 m or less counts as 1, 3.0 m or more as 0. Legacy models have no road edges. |
+
+The frame score is the **better** of the two: the road counts as visible if the model can locate either the lane lines or a road edge, and a frame scores low only when it can locate neither. Lane lines alone are a poor signal: on a normal real drive they faded below 0.37 on a quarter of the frames (intersections, worn paint). The model's `confidence` class is not used: on that same drive it was `red` for 80% of frames, because it rates driving decisions, not road visibility.
+
+The thresholds were calibrated on real `modelV2` output of one normal 20 s drive (better edge std: median 0.81 m, 95th percentile 2.1 m), where every frame scores at least 0.92. That is a small sample: before relying on the map, run it on normal drives of your own roads to set a baseline.
 
 Frames are placed on the map by interpolating GPS (`gpsLocationExternal`, falling back to `gpsLocation`). GPS goes through the [OSINT toolkit](../osint)'s normalization: fixes without `hasFix`, with impossible jumps, or worse than 50 m are dropped (Qualcomm fixes report no accuracy, so that filter can't apply to them). Frames below 1 m/s and GPS gaps over 2 s are skipped. The drive is cut into ~100 m segments, and each segment is classed by its 10th-percentile score, so a short bad patch isn't averaged away: **good** ≥ 0.65, **degraded** ≥ 0.35, **poor** below that.
 
 ## Usage
 
-`modelV2` is only in **rlogs**, not qlogs; with qlogs the tool warns and the map is empty.
+`modelV2` is only in **rlogs**, not qlogs; with qlogs the tool warns and the map is empty. Pre-2020 rlogs use the legacy model, which has lane lines but no road edges, so their scores are less informative.
 
 ```bash
 # local rlog files, e.g. copied from the device's /data/media/0/realdata
@@ -43,3 +46,5 @@ The GeoJSON has exact positions. Before sharing it publicly, remove sensitive pl
 ```bash
 pytest openpilot/tools/road_passability
 ```
+
+The tests use only real recordings: a 2018 comma2k19 segment (legacy model and u-blox GPS), two 2021 drives with GPS, and real `modelV2` output from openpilot's model replay. They're downloaded once and checked against pinned SHA-256 hashes; see `openpilot/tools/osint/common/realdata.py`. No real recording has both model output and a stop, so the low-speed filter isn't tested end to end.

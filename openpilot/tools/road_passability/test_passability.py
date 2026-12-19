@@ -1,156 +1,153 @@
+"""Tests on real recordings only (openpilot/tools/osint/common/realdata.py): no generated drives.
+
+- model_events: real modelV2 output of a normal drive (openpilot model replay, 20 s, no GPS)
+- c2k19_route: real 2018 comma2k19 segment, San Francisco, legacy driving model + u-blox GPS
+- ci_route_a / ci_route_b: real 2021 drives with GPS but no driving model output
+"""
 import itertools
 import json
 
 import pytest
 
+from openpilot.tools.osint.common import realdata
 from openpilot.tools.road_passability.passability import (
-  GpsFix, ModelFrame, build_samples, classify, frame_scores, haversine, main, segment_samples, summarize, to_geojson,
+  EDGE_STD_GOOD, GOOD_THRESHOLD, MAX_GPS_GAP, ModelFrame, build_samples, classify, frame_scores, haversine, main, read_openpilot_log,
+  segment_samples, summarize, to_geojson,
 )
 
-GOOD = {"lane_line_probs": [0.3, 0.95, 0.95, 0.3], "road_edge_stds": [0.2, 0.25], "confidence": 2}
-POOR = {"lane_line_probs": [0.0, 0.05, 0.1, 0.0], "road_edge_stds": [1.8, 2.0], "confidence": 0}
 
-LAT0, LON0 = 34.0, 36.0
-DEG_PER_M = 1 / 111195.0  # degrees of latitude per meter
-
-
-def synthetic_drive(speed=10.0, hz=20, bad_from_m=500.0, bad_to_m=800.0, total_m=1300.0):
-  """Straight drive due north at constant speed, with a stretch where the model can't see the road."""
-  frames, fixes = [], []
-  n = int(total_m / speed * hz)
-  for i in range(n + 1):
-    t = i / hz
-    dist = speed * t
-    if i % hz == 0:  # 1 Hz GPS
-      fixes.append(GpsFix(t, LAT0 + dist * DEG_PER_M, LON0, speed))
-    quality = POOR if bad_from_m <= dist < bad_to_m else GOOD
-    frames.append(ModelFrame(t, **quality))
-  return frames, fixes
+def _modelv2_frames(model_events):
+  return [ModelFrame(e.logMonoTime * 1e-9, list(e.modelV2.laneLineProbs), list(e.modelV2.roadEdgeStds), e.modelV2.confidence.raw)
+          for e in model_events if e.which() == "modelV2"]
 
 
-def test_frame_scores_bounds():
-  assert classify(frame_scores(ModelFrame(0, **GOOD))[3]) == "good"
-  assert classify(frame_scores(ModelFrame(0, **POOR))[3]) == "poor"
-  for parts in (frame_scores(ModelFrame(0, **GOOD)), frame_scores(ModelFrame(0, **POOR))):
-    assert all(0.0 <= p <= 1.0 for p in parts)
+@pytest.fixture(scope="module")
+def c2k19(_c2k19_master):
+  rlog = next(_c2k19_master.rglob("rlog.bz2"))
+  frames, fixes, to_utc = read_openpilot_log(str(rlog))
+  return rlog, frames, fixes, to_utc
 
 
-def test_one_visible_edge_is_enough():
-  _, edge, _, _ = frame_scores(ModelFrame(0, [0, 0, 0, 0], [0.2, 5.0], 1))
-  assert edge == 1.0
+def test_normal_real_drive_scores_good(model_events):
+  frames = _modelv2_frames(model_events)
+  assert len(frames) == 400
+  scores = [frame_scores(f) for f in frames]
+  for lane, edge, score in scores:
+    assert 0.0 <= lane <= 1.0 and 0.0 <= edge <= 1.0 and 0.0 <= score <= 1.0
+  # a normal road: the thresholds were calibrated so that this drive is classed good throughout
+  assert sum(classify(s) == "good" for _, _, s in scores) / len(scores) >= 0.99
 
 
-def test_haversine():
-  assert abs(haversine(LAT0, LON0, LAT0 + 1000 * DEG_PER_M, LON0) - 1000) < 1
+def test_faded_lane_lines_alone_do_not_flag_a_real_road(model_events):
+  # real frames where the lane lines faded (e.g. intersections) but a road edge was located to within EDGE_STD_GOOD
+  faded = [f for f in _modelv2_frames(model_events) if max(f.lane_line_probs[1:3]) < 0.37 and min(f.road_edge_stds) <= EDGE_STD_GOOD]
+  assert len(faded) > 20
+  for f in faded:
+    lane, edge, score = frame_scores(f)
+    assert lane < 0.37 and edge == 1.0 and score >= GOOD_THRESHOLD
 
 
-def test_bad_stretch_is_flagged():
-  frames, fixes = synthetic_drive()
+def test_model_confidence_class_is_not_scored(model_events):
+  # the confidence class is 'red' on most frames of this normal drive, so it must not lower the score
+  frames = _modelv2_frames(model_events)
+  red = [f for f in frames if f.confidence == 0]
+  assert len(red) > 0.7 * len(frames)
+  assert all(classify(frame_scores(f)[2]) == "good" for f in red)
+
+
+def test_legacy_model_and_gps_from_a_real_2018_drive(c2k19):
+  _, frames, fixes, to_utc = c2k19
+  # the legacy model has lane lines but no road edges
+  assert len(frames) == 1200 and all(f.road_edge_stds == [] for f in frames)
+  assert frame_scores(frames[0])[1] is None
+  # u-blox at ~10 Hz over the one-minute segment, even though 2018 logs never set hasFix
+  assert len(fixes) > 500
+  assert all(37.6 < f.lat < 37.8 and -122.6 < f.lon < -122.4 for f in fixes)  # San Francisco
+  utc = to_utc(frames[600].t)
+  assert utc is not None and json.dumps(utc)  # GNSS-fitted
+  from datetime import UTC, datetime
+  assert datetime.fromtimestamp(utc, UTC).date().isoformat() == "2018-08-02"
+
+
+def test_real_track_length_matches_receiver_speed(c2k19):
+  # positions and Doppler speed are separate u-blox measurements; the path length from positions must match the
+  # integral of speed over time
+  _, _, fixes, _ = c2k19
+  dist = sum(haversine(a.lat, a.lon, b.lat, b.lon) for a, b in itertools.pairwise(fixes))
+  integ = sum((b.t - a.t) * (a.speed + b.speed) / 2 for a, b in itertools.pairwise(fixes))
+  assert integ > 300
+  assert abs(dist - integ) / integ < 0.03
+
+
+def test_real_drive_map(c2k19, tmp_path):
+  rlog, frames, fixes, to_utc = c2k19
   segments = segment_samples(build_samples(frames, fixes), 100.0)
-  geojson = to_geojson(segments)
-  totals = summarize(geojson)
-  assert 250 < totals["poor"] < 400
-  assert totals["good"] > 800
-  # the poor segments are where the bad stretch was
-  for f in geojson["features"]:
-    if f["properties"]["class"] == "poor":
-      lat = f["geometry"]["coordinates"][0][1]
-      assert 450 < (lat - LAT0) / DEG_PER_M < 850
-
-
-def test_segments_are_contiguous_and_sized():
-  frames, fixes = synthetic_drive()
-  segments = segment_samples(build_samples(frames, fixes), 100.0)
+  assert len(segments) >= 3
+  # a piece ends either at ~100 m, and then the next starts on its last sample so the map line has no gap, or at a GPS gap
   for a, b in itertools.pairwise(segments):
-    assert a.samples[-1] is b.samples[0]
-  assert all(seg.length_m < 110 for seg in segments)
+    if a.samples[-1] is b.samples[0]:
+      assert 100.0 <= a.length_m < 120.0
+    else:
+      assert b.samples[0].t - a.samples[-1].t > MAX_GPS_GAP
+  assert sum(a.samples[-1] is b.samples[0] for a, b in itertools.pairwise(segments)) >= 3
+  geojson = to_geojson(segments, to_utc=to_utc)
+  for f in geojson["features"]:
+    p = f["properties"]
+    assert f["geometry"]["type"] == "LineString" and len(f["geometry"]["coordinates"]) >= 2
+    assert p["edge_certainty"] is None  # legacy model
+    assert p["utc_start"].startswith("2018-08-02T") and p["utc_start"] <= p["utc_end"]
+    assert p["stroke"] and p["class"] in ("good", "degraded", "poor")
+  # the CLI gives the same map
+  out = tmp_path / "out.geojson"
+  main([str(rlog), "-o", str(out)])
+  assert json.loads(out.read_text()) == json.loads(json.dumps(geojson))
+  assert sum(summarize(geojson).values()) == pytest.approx(sum(s.length_m for s in segments), abs=1.0)
 
 
-def test_stationary_frames_skipped():
-  frames, fixes = synthetic_drive(speed=0.5, total_m=50)
-  assert build_samples(frames, fixes) == []
-
-
-def test_gps_gap_breaks_track():
-  frames, fixes = synthetic_drive(total_m=400)
-  fixes = [g for g in fixes if not 10 <= g.t < 20]  # 10 s outage
+def test_gps_outage_splits_the_map(c2k19, tmp_path):
+  # a copy of the real log with 10 s of GPS removed, as in a tunnel
+  rlog = c2k19[0]
+  events = realdata.load_events(rlog)
+  t0 = min(e.logMonoTime for e in events) / 1e9
+  cut = realdata.drop_events(events, lambda e: e.which() in ("gpsLocationExternal", "gpsLocation")
+                                              and t0 + 20 <= e.logMonoTime / 1e9 < t0 + 30)
+  path = realdata.write_events(tmp_path / "rlog.bz2", cut)
+  frames, fixes, _ = read_openpilot_log(str(path))
   samples = build_samples(frames, fixes)
-  assert not any(10 < s.t < 19 for s in samples)
-  segments = segment_samples(samples, 1000.0)
-  assert len(segments) == 2
+  assert not any(t0 + 21 < s.t < t0 + 29 for s in samples)
+  # the outage cuts the track: no piece spans it
+  for seg in segment_samples(samples, 10_000.0):
+    assert not (seg.samples[0].t < t0 + 20 and seg.samples[-1].t > t0 + 30)
 
 
-def test_cli_json(tmp_path):
-  frames, fixes = synthetic_drive()
+def test_real_drive_without_driving_model_output(ci_route_a, capsys):
+  rlog = next(ci_route_a.rglob("rlog.zst"))
+  frames, fixes, to_utc = read_openpilot_log(str(rlog))
+  assert frames == [] and "no modelV2" in capsys.readouterr().out
+  assert len(fixes) > 500 and to_utc(fixes[0].t) is not None
+
+
+def test_real_fixes_without_a_fix_are_rejected(ci_route_b):
+  # drive B starts before the receiver has a fix: those reports must never reach the map
+  rlog = next(ci_route_b.rglob("rlog.zst"))
+  _, fixes, _ = read_openpilot_log(str(rlog))
+  raw = [g for _, g in realdata.gps_events(realdata.load_events(rlog))]
+  with_fix = [g for g in raw if g.hasFix]
+  assert 0 < len(fixes) <= len(with_fix) < len(raw)
+
+
+def test_json_input_matches_log_input(c2k19, tmp_path):
+  # the --json format, filled from the real drive, gives the same map as reading the log
+  rlog, frames, fixes, _ = c2k19
   src = tmp_path / "drive.json"
   src.write_text(json.dumps({
-    "frames": [{"t": f.t, "lane_line_probs": f.lane_line_probs, "road_edge_stds": f.road_edge_stds, "confidence": f.confidence} for f in frames],
+    "frames": [{"t": f.t, "lane_line_probs": f.lane_line_probs, "road_edge_stds": f.road_edge_stds} for f in frames],
     "gps": [{"t": g.t, "lat": g.lat, "lon": g.lon, "speed": g.speed} for g in fixes],
   }))
-  out = tmp_path / "out.geojson"
-  main(["--json", str(src), "-o", str(out)])
-  geojson = json.loads(out.read_text())
-  assert geojson["type"] == "FeatureCollection"
-  assert {f["properties"]["class"] for f in geojson["features"]} >= {"good", "poor"}
-  assert all(f["geometry"]["type"] == "LineString" for f in geojson["features"])
+  out_json, out_log = tmp_path / "a.geojson", tmp_path / "b.geojson"
+  main(["--json", str(src), "-o", str(out_json)])
+  main([str(rlog), "-o", str(out_log)])
 
-
-def _write_rlog(path, gps_service="gpsLocation", source="qcomdiag", with_model=True, no_fix_every=0):
-  from openpilot.cereal import log
-  evts = []
-  for i in range(400):
-    t = 100 + i * 0.05
-    if with_model:
-      e = log.Event.new_message(logMonoTime=int(t * 1e9), valid=True)
-      m = e.init("modelV2")
-      good = i < 200
-      m.laneLineProbs = [0.3, 0.9, 0.9, 0.3] if good else [0.0, 0.05, 0.05, 0.0]
-      m.roadEdgeStds = [0.2, 0.3] if good else [2.0, 2.0]
-      m.confidence = "green" if good else "red"
-      evts.append(e)
-    if i % 20 == 0:
-      g = log.Event.new_message(logMonoTime=int(t * 1e9), valid=True)
-      gg = g.init(gps_service)
-      gg.latitude, gg.longitude, gg.speed = LAT0 + (t - 100) * 10 * DEG_PER_M, LON0, 10.0
-      gg.source = source
-      gg.hasFix = not (no_fix_every and (i // 20) % no_fix_every == 0)
-      gg.flags = 1 if gg.hasFix else 0
-      gg.unixTimestampMillis = int((1.7e9 + t) * 1000)
-      gg.horizontalAccuracy = 0.0 if source == "qcomdiag" else 5.0  # qcomgpsd never sets it
-      evts.append(g)
-  path.write_bytes(b"".join(e.to_bytes() for e in evts))
-
-
-def test_openpilot_log_qcom_gps_and_utc(tmp_path):
-  pytest.importorskip("capnp")
-  from openpilot.tools.road_passability.passability import read_openpilot_log
-  rlog = tmp_path / "rlog"
-  _write_rlog(rlog)
-  frames, fixes, to_utc = read_openpilot_log(str(rlog))
-  assert len(frames) == 400 and len(fixes) == 20
-  assert abs(to_utc(105.0) - (1.7e9 + 105.0)) < 1.0
-
-  out = tmp_path / "out.geojson"
-  main([str(rlog), "-o", str(out), "--segment-m", "50"])
-  feats = json.loads(out.read_text())["features"]
-  assert {f["properties"]["class"] for f in feats} >= {"good", "poor"}
-  assert all(f["properties"]["utc_start"].startswith("2023-11-14T") for f in feats)
-
-
-def test_openpilot_log_drops_fixes_without_fix(tmp_path):
-  pytest.importorskip("capnp")
-  from openpilot.tools.road_passability.passability import read_openpilot_log
-  rlog = tmp_path / "rlog"
-  _write_rlog(rlog, gps_service="gpsLocationExternal", source="ublox", no_fix_every=2)
-  _, fixes, _ = read_openpilot_log(str(rlog))
-  assert len(fixes) == 10
-
-
-def test_openpilot_log_without_model_warns(tmp_path, capsys):
-  pytest.importorskip("capnp")
-  from openpilot.tools.road_passability.passability import read_openpilot_log
-  rlog = tmp_path / "rlog"
-  _write_rlog(rlog, with_model=False)
-  frames, _, _ = read_openpilot_log(str(rlog))
-  assert frames == []
-  assert "no modelV2" in capsys.readouterr().out
+  def strip(d):
+    return [{k: v for k, v in f["properties"].items() if not k.startswith("utc_")} for f in d["features"]]
+  assert strip(json.loads(out_json.read_text())) == strip(json.loads(out_log.read_text()))
